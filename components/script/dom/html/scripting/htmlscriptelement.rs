@@ -8,22 +8,26 @@ use std::ffi::CStr;
 use std::fs::read_to_string;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
 use dom_struct::dom_struct;
 use encoding_rs::Encoding;
 use html5ever::{LocalName, Prefix, local_name};
 use js::context::JSContext;
+use js::offthread::compile_to_stencil_offthread;
 use js::rust::HandleObject;
 use net_traits::blob_url_store::UrlWithBlobClaim;
-use net_traits::http_status::HttpStatus;
 use net_traits::request::{
     CorsSettings, Destination, ParserMetadata, Referrer, RequestBuilder, RequestId,
 };
 use net_traits::{FetchMetadata, Metadata, NetworkError, ResourceFetchTiming};
+use pixels::CorsStatus;
 use script_bindings::cell::DomRefCell;
 use script_bindings::domstring::{DOMString, TracedDOMString};
+use script_bindings::trace::RootedTraceableBox;
 use servo_base::id::WebViewId;
+use servo_config::pref;
 use servo_url::ServoUrl;
 use style::attr::AttrValue;
 use style::str::{HTML_SPACE_CHARACTERS, StaticStringVec};
@@ -65,7 +69,9 @@ use crate::fetch::network_listener::{self, FetchResponseListener, ResourceTiming
 use crate::runtime::script_runtime::IntroductionType;
 use crate::scripting::fetching_options::ScriptFetchOptions;
 use crate::scripting::import_map::{ImportMap, parse_an_import_map_string, register_import_map};
-use crate::scripting::script_execution::{ClassicScript, RethrowErrors, ScriptOptions};
+use crate::scripting::script_execution::{
+    ClassicScript, RethrowErrors, ScriptOptions, fill_compile_options,
+};
 use crate::scripting::script_module::{
     ModuleTree, fetch_an_external_module_script, fetch_inline_module_script,
 };
@@ -114,7 +120,7 @@ pub(crate) struct HTMLScriptElement {
     marked_as_render_blocking: Cell<bool>,
 
     /// <https://html.spec.whatwg.org/multipage/#concept-script-result>
-    result: DomRefCell<Option<Box<ScriptResult>>>,
+    result: DomRefCell<Option<TracedScriptResult>>,
 }
 
 impl HTMLScriptElement {
@@ -149,9 +155,9 @@ impl HTMLScriptElement {
         proto: Option<HandleObject>,
         creator: ElementCreator,
     ) -> DomRoot<HTMLScriptElement> {
-        Node::reflect_node_with_proto(
+        Node::reflect_weak_referenceable_node_with_proto(
             cx,
-            Box::new(HTMLScriptElement::new_inherited(
+            Rc::new(HTMLScriptElement::new_inherited(
                 local_name, prefix, document, creator,
             )),
             document,
@@ -203,25 +209,29 @@ impl HTMLScriptElement {
 
     /// <https://html.spec.whatwg.org/multipage/#steps-to-run-when-the-result-is-ready>
     fn finish_fetching_a_script(&self, cx: &mut JSContext, script_kind: ExternalScriptKind) {
-        let load = self.result.take().expect("Result must be ready to proceed");
+        let load = self
+            .result
+            .take()
+            .map(|result| result.map(Into::into))
+            .expect("Result must be ready to proceed");
 
         // Step 2. If el's steps to run when the result is ready are not null, then run them.
         match script_kind {
             ExternalScriptKind::Asap => {
                 let document = self.preparation_time_document.get().unwrap();
-                document.asap_script_loaded(cx, self, *load)
+                document.asap_script_loaded(cx, self, load)
             },
             ExternalScriptKind::AsapInOrder => {
                 let document = self.preparation_time_document.get().unwrap();
-                document.asap_in_order_script_loaded(cx, self, *load)
+                document.asap_in_order_script_loaded(cx, self, load)
             },
             ExternalScriptKind::Deferred => {
                 let document = self.parser_document.as_rooted();
-                document.deferred_script_loaded(cx, self, *load);
+                document.deferred_script_loaded(cx, self, load);
             },
             ExternalScriptKind::ParsingBlocking => {
                 let document = self.parser_document.as_rooted();
-                document.pending_parsing_blocking_script_loaded(self, *load, cx);
+                document.pending_parsing_blocking_script_loaded(self, load, cx);
             },
         }
 
@@ -258,14 +268,45 @@ pub(crate) enum ScriptType {
     ImportMap,
 }
 
+#[derive(JSTraceable, MallocSizeOf)]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+pub(crate) enum TracedScript {
+    Classic(Box<ClassicScript>),
+    Module(#[conditional_malloc_size_of] Rc<ModuleTree>),
+}
+
+#[expect(clippy::large_enum_variant)]
+pub(crate) enum Script {
+    Classic(RootedTraceableBox<ClassicScript>),
+    Module(RootedTraceableBox<Rc<ModuleTree>>),
+    ImportMap(Fallible<ImportMap>),
+}
+
+pub(crate) type TracedScriptResult = Result<TracedScript, ()>;
 pub(crate) type ScriptResult = Result<Script, ()>;
 
-// TODO merge classic and module scripts
-#[derive(JSTraceable, MallocSizeOf)]
-pub(crate) enum Script {
-    Classic(ClassicScript),
-    Module(#[conditional_malloc_size_of] Rc<ModuleTree>),
-    ImportMap(Fallible<ImportMap>),
+impl From<Script> for TracedScript {
+    fn from(value: Script) -> Self {
+        match value {
+            Script::Classic(classic) => TracedScript::Classic(classic.into_box()),
+            Script::Module(module) => TracedScript::Module(*module.into_box()),
+            Script::ImportMap(_) => {
+                unreachable!("Import maps are executed immediately, traced variant is not needed")
+            },
+        }
+    }
+}
+
+impl From<TracedScript> for Script {
+    #[cfg_attr(crown, expect(crown::unrooted_must_root))]
+    fn from(value: TracedScript) -> Self {
+        match value {
+            TracedScript::Classic(classic) => {
+                Script::Classic(RootedTraceableBox::from_box(classic))
+            },
+            TracedScript::Module(module) => Script::Module(RootedTraceableBox::new(module)),
+        }
+    }
 }
 
 /// The context required for asynchronously loading an external script source.
@@ -293,42 +334,30 @@ struct ClassicContext {
 
 impl FetchResponseListener for ClassicContext {
     // TODO(KiChjang): Perhaps add custom steps to perform fetch here?
-    fn process_request_body(&mut self, _: RequestId) {}
+    fn process_request_body(&mut self, _: &GlobalScope, _: RequestId) {}
 
     fn process_response(
         &mut self,
         _: &mut JSContext,
+        _: &GlobalScope,
         _: RequestId,
         metadata: Result<FetchMetadata, NetworkError>,
     ) {
         self.metadata = metadata.ok().map(|metadata| {
-            self.response_was_cors_cross_origin = metadata.is_cors_cross_origin();
+            self.response_was_cors_cross_origin = metadata.cors_status() == CorsStatus::Unsafe;
             metadata.into()
         });
 
-        let status = self
-            .metadata
-            .as_ref()
-            .map(|m| m.status.clone())
-            .unwrap_or_else(HttpStatus::new_error);
-
-        self.status = {
-            if status.is_error() {
-                Err(NetworkError::ResourceLoadError(
-                    "No http status code received".to_owned(),
-                ))
-            } else if status.is_success() {
-                Ok(())
-            } else {
-                Err(NetworkError::ResourceLoadError(format!(
-                    "HTTP error code {}",
-                    status.code()
-                )))
-            }
-        };
+        self.status = network_listener::check_response_status(self.metadata.as_ref());
     }
 
-    fn process_response_chunk(&mut self, _: &mut JSContext, _: RequestId, chunk: Bytes) {
+    fn process_response_chunk(
+        &mut self,
+        _: &mut JSContext,
+        _: &GlobalScope,
+        _: RequestId,
+        chunk: Bytes,
+    ) {
         if self.status.is_ok() {
             self.data.extend_from_slice(&chunk);
         }
@@ -339,12 +368,13 @@ impl FetchResponseListener for ClassicContext {
     fn process_response_eof(
         mut self,
         cx: &mut JSContext,
+        global: &GlobalScope,
         _: RequestId,
         response: Result<(), NetworkError>,
         timing: ResourceFetchTiming,
     ) {
         // Resource timing is expected to be available before "error" or "load" events are fired.
-        network_listener::submit_timing(cx, &self, &response, &timing);
+        network_listener::submit_timing(cx, global, &self, &response, &timing);
 
         let elem = self.elem.root();
 
@@ -355,7 +385,7 @@ impl FetchResponseListener for ClassicContext {
                     error, self.url
                 );
                 // Step 6, response is an error.
-                *elem.result.borrow_mut() = Some(Box::new(Err(())));
+                *elem.result.borrow_mut() = Some(Err(()));
                 elem.finish_fetching_a_script(cx, self.kind);
                 return;
             },
@@ -390,6 +420,49 @@ impl FetchResponseListener for ClassicContext {
             self.response_was_cors_cross_origin,
         );
 
+        let fetch_options = self.fetch_options.clone();
+
+        if pref!(dom_script_asynch) {
+            let options = fill_compile_options(
+                cx,
+                final_url.as_str(),
+                script_options,
+                Some(IntroductionType::SRC_SCRIPT),
+                1,
+            );
+
+            let src = Arc::new(source_text.to_string());
+
+            let task_source = global
+                .task_manager()
+                .dom_manipulation_task_source()
+                .to_sendable();
+
+            let trusted = self.elem.clone();
+
+            let _offthread_token = compile_to_stencil_offthread(options.ptr, src, move |result| {
+                task_source.queue(task!(instantiate_stencil: move |cx| {
+                    let script_element = trusted.root();
+
+                    let script = ClassicScript::from_stencil(
+                        cx,
+                        result,
+                        final_url,
+                        script_options,
+                        fetch_options,
+                    );
+
+                    let load = Script::Classic(script);
+                    *script_element.result.borrow_mut() = Some(Ok(load.into()));
+                    script_element.finish_fetching_a_script(cx, self.kind);
+                }));
+
+                None
+            });
+
+            return;
+        }
+
         // Step 5.7. Let script be the result of creating a classic script given
         // sourceText, settingsObject, response's URL, options, mutedErrors, and url.
         let script = global.create_a_classic_script(
@@ -397,53 +470,23 @@ impl FetchResponseListener for ClassicContext {
             source_text,
             final_url,
             script_options,
-            self.fetch_options.clone(),
+            fetch_options,
             Some(IntroductionType::SRC_SCRIPT),
             1,
         );
 
-        /*
-        let options = unsafe { CompileOptionsWrapper::new(*cx, final_url.as_str(), 1) };
-
-        let can_compile_off_thread = pref!(dom_script_asynch) &&
-            unsafe { CanCompileOffThread(*cx, options.ptr as *const _, source_text.len()) };
-
-        if can_compile_off_thread {
-            let source_string = source_text.to_string();
-
-            let context = Box::new(OffThreadCompilationContext {
-                script_element: self.elem.clone(),
-                script_kind: self.kind,
-                final_url,
-                url: self.url.clone(),
-                task_source: elem.owner_global().task_manager().dom_manipulation_task_source(),
-                script_text: source_string,
-                fetch_options: self.fetch_options.clone(),
-            });
-
-            unsafe {
-                assert!(!CompileToStencilOffThread1(
-                    *cx,
-                    options.ptr as *const _,
-                    &mut transform_str_to_source_text(&context.script_text) as *mut _,
-                    Some(off_thread_compilation_callback),
-                    Box::into_raw(context) as *mut c_void,
-                )
-                .is_null());
-            }
-        } else {*/
-        *elem.result.borrow_mut() = Some(Box::new(Ok(Script::Classic(script))));
+        let load = Script::Classic(script);
+        *elem.result.borrow_mut() = Some(Ok(load.into()));
         elem.finish_fetching_a_script(cx, self.kind);
-        // }
     }
 
     fn process_csp_violations(
         &mut self,
         cx: &mut JSContext,
+        global: &GlobalScope,
         _request_id: RequestId,
         violations: Vec<Violation>,
     ) {
-        let global = &self.resource_timing_global();
         let elem = self.elem.root();
         global.report_csp_violations(cx, violations, Some(elem.upcast()), None);
     }
@@ -455,18 +498,9 @@ impl FetchResponseListener for ClassicContext {
 
 impl ResourceTimingListener for ClassicContext {
     fn resource_timing_information(&self) -> (InitiatorType, ServoUrl) {
-        let initiator_type = InitiatorType::LocalName(
-            self.elem
-                .root()
-                .upcast::<Element>()
-                .local_name()
-                .to_string(),
-        );
+        let initiator_type =
+            InitiatorType::LocalName(self.elem.root().upcast::<Element>().local_name().clone());
         (initiator_type, self.url.url())
-    }
-
-    fn resource_timing_global(&self) -> DomRoot<GlobalScope> {
-        self.elem.root().owner_document().global()
     }
 }
 
@@ -670,9 +704,8 @@ impl HTMLScriptElement {
 
         // Step 19. CSP.
         if !element.has_attribute(&local_name!("src")) &&
-            global
-                .get_csp_list()
-                .should_elements_inline_type_behavior_be_blocked(
+            global.call_on_csp_list(|csp_list| {
+                csp_list.should_elements_inline_type_behavior_be_blocked(
                     cx,
                     global,
                     element,
@@ -680,6 +713,7 @@ impl HTMLScriptElement {
                     &text,
                     self.line_number as u32,
                 )
+            })
         {
             warn!("Blocking inline script due to CSP");
             return;
@@ -739,7 +773,8 @@ impl HTMLScriptElement {
         // Step 26. Let referrer policy be the current state of el's referrerpolicy content attribute.
         let referrer_policy = referrer_policy_for_element(element);
 
-        // TODO: Step 27. Fetch priority.
+        // Step 27. Let fetch priority be the current state of el's fetchpriority content attribute.
+        let fetch_priority = self.FetchPriority().into();
 
         // Step 28. Let parser metadata be "parser-inserted" if el is parser-inserted,
         // and "not-parser-inserted" otherwise.
@@ -749,12 +784,19 @@ impl HTMLScriptElement {
             ParserMetadata::NotParserInserted
         };
 
-        // Step 29. Fetch options.
+        // Step 29. Let options be a script fetch options whose
+        // cryptographic nonce is cryptographic nonce,
+        // integrity metadata is integrity metadata,
+        // parser metadata is parser metadata,
+        // credentials mode is module script credentials mode,
+        // referrer policy is referrer policy,
+        // and fetch priority is fetch priority.
         let mut script_fetch_options = ScriptFetchOptions {
             cryptographic_nonce,
             integrity_metadata,
             parser_metadata,
             referrer_policy,
+            fetch_priority,
             credentials_mode: module_credentials_mode,
             render_blocking: false,
         };
@@ -844,8 +886,10 @@ impl HTMLScriptElement {
                         global,
                         script_fetch_options,
                         move |cx, module_tree| {
-                            let load = module_tree.map(Script::Module).ok_or(());
-                            *script.result.borrow_mut() = Some(Box::new(load));
+                            let load = module_tree
+                                .map(|module| Script::Module(RootedTraceableBox::new(module)))
+                                .ok_or(());
+                            *script.result.borrow_mut() = Some(load.map(Into::into));
 
                             script.finish_fetching_a_script(cx, kind);
                         },
@@ -904,7 +948,7 @@ impl HTMLScriptElement {
                     let script = DomRoot::from_ref(self);
                     // Step 32.2.2.3 Fetch an inline module script graph, given source text, base
                     // URL, settings object, options, and with the following steps given result:
-                    fetch_inline_module_script(
+                    let module = fetch_inline_module_script(
                         cx,
                         global,
                         text,
@@ -913,9 +957,9 @@ impl HTMLScriptElement {
                         self.line_number as u32,
                         introduction_type,
                         move |_, module_tree| {
-                            let load = module_tree.map(Script::Module).ok_or(());
-                            *script.result.borrow_mut() = Some(Box::new(load));
-
+                            if module_tree.is_none() {
+                                *script.result.borrow_mut() = Some(Err(()));
+                            }
                             let trusted = Trusted::new(&*script);
 
                             // Queue an element task on the networking task source given el to perform the following steps:
@@ -930,6 +974,8 @@ impl HTMLScriptElement {
                                 }));
                         },
                     );
+
+                    *self.result.borrow_mut() = Some(Ok(TracedScript::Module(*module.into_box())));
                 },
                 ScriptType::ImportMap => {
                     // Step 32.1 Let result be the result of creating an import map
@@ -1303,6 +1349,17 @@ impl HTMLScriptElementMethods<crate::DomTypeHolder> for HTMLScriptElement {
     // https://html.spec.whatwg.org/multipage/#dom-script-htmlfor
     make_setter!(SetHtmlFor, "for");
 
+    // <https://html.spec.whatwg.org/multipage/#attr-script-fetchpriority>
+    make_enumerated_getter!(
+        FetchPriority,
+        "fetchpriority",
+        "high" | "low" | "auto",
+        missing => "auto",
+        invalid => "auto"
+    );
+    // https://html.spec.whatwg.org/multipage/#attr-script-fetchpriority
+    make_setter!(SetFetchPriority, "fetchpriority");
+
     /// <https://html.spec.whatwg.org/multipage/#dom-script-crossorigin>
     fn GetCrossOrigin(&self) -> Option<DOMString> {
         reflect_cross_origin_attribute(self.upcast::<Element>())
@@ -1322,9 +1379,9 @@ impl HTMLScriptElementMethods<crate::DomTypeHolder> for HTMLScriptElement {
     make_setter!(SetReferrerPolicy, "referrerpolicy");
 
     /// <https://w3c.github.io/trusted-types/dist/spec/#dom-htmlscriptelement-innertext>
-    fn InnerText(&self) -> TrustedScriptOrString {
+    fn InnerText(&self, cx: &mut JSContext) -> TrustedScriptOrString {
         // Step 1: Return the result of running get the text steps with this.
-        TrustedScriptOrString::String(self.upcast::<HTMLElement>().get_inner_outer_text())
+        TrustedScriptOrString::String(self.upcast::<HTMLElement>().get_inner_outer_text(cx))
     }
 
     /// <https://w3c.github.io/trusted-types/dist/spec/#the-innerText-idl-attribute>

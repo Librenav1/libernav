@@ -32,7 +32,8 @@ pub enum AudioBufferSourceNodeMessage {
 #[derive(Debug, Clone, MallocSizeOf)]
 pub struct AudioBufferSourceNodeOptions {
     /// The audio asset to be played.
-    pub buffer: Option<AudioBuffer>,
+    #[conditional_malloc_size_of]
+    pub buffer: Option<Arc<AudioBuffer>>,
     /// The initial value for the detune AudioParam.
     pub detune: f32,
     /// The initial value for the loop_enabled attribute.
@@ -109,7 +110,7 @@ impl AudioBufferSourceNode {
     pub fn new(options: AudioBufferSourceNodeOptions, channel_info: ChannelInfo) -> Self {
         Self {
             channel_info,
-            buffer: options.buffer.map(Arc::new),
+            buffer: options.buffer,
             buffer_pos: 0.,
             detune: Param::new_krate(options.detune),
             initialized_pos: false,
@@ -159,6 +160,7 @@ impl AudioNodeEngine for AudioBufferSourceNode {
         0
     }
 
+    /// <https://webaudio.github.io/web-audio-api/#playback-AudioBufferSourceNode>
     fn process(&mut self, mut inputs: Chunk, info: &BlockInfo) -> Chunk {
         debug_assert!(inputs.is_empty());
 
@@ -178,13 +180,20 @@ impl AudioNodeEngine for AudioBufferSourceNode {
         let buffer = self.buffer.as_ref().unwrap();
 
         let (mut actual_loop_start, mut actual_loop_end) = (0., buffer.len() as f64);
+        // https://webaudio.github.io/web-audio-api/#looping-AudioBufferSourceNode
+        // > The effective loop start and end points are required to lie within
+        // > the range of zero and the buffer duration, as specified in the algorithm below.
+        // > loopEnd is further constrained to be at or after loopStart.
+        // > If any of these constraints are violated,
+        // > the loop is considered to include the entire buffer contents.
         if self.loop_enabled {
-            let loop_start = self.loop_start.unwrap_or(0.);
-            let loop_end = self.loop_end.unwrap_or(0.);
+            let length = buffer.len() as f64;
+            let loop_start = self.loop_start.unwrap_or(0.) * (buffer.sample_rate as f64);
+            let loop_end = self.loop_end.unwrap_or(0.) * (buffer.sample_rate as f64);
 
-            if loop_start >= 0. && loop_end > loop_start {
-                actual_loop_start = loop_start * (buffer.sample_rate as f64);
-                actual_loop_end = loop_end * (buffer.sample_rate as f64);
+            if loop_start >= 0. && loop_end > 0. && loop_start < loop_end && loop_end <= length {
+                actual_loop_start = loop_start;
+                actual_loop_end = loop_end;
             }
         }
 
@@ -434,6 +443,15 @@ impl AudioBuffer {
                     self.buffers[chan as usize][prev]
                 }
             },
+        }
+    }
+
+    pub fn scale(&mut self, scale: f64) {
+        for buffer in self.buffers.as_mut_slice() {
+            *buffer = buffer
+                .iter()
+                .map(|x| (*x as f64 * scale) as f32)
+                .collect::<Vec<_>>();
         }
     }
 

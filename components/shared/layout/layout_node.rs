@@ -24,7 +24,7 @@ use crate::layout_dom::{DangerousStyleNodeOf, LayoutElementOf, LayoutNodeOf};
 use crate::pseudo_element_chain::PseudoElementChain;
 use crate::{
     GenericLayoutData, HTMLCanvasData, HTMLMediaData, LayoutDataTrait, LayoutDomTypeBundle,
-    LayoutNodeType, SVGElementData,
+    LayoutNodeType, SVGElementData, TextAreaSize,
 };
 
 /// A trait that exposes a DOM nodes to layout. Implementors of this trait must abide by certain
@@ -80,8 +80,7 @@ pub trait LayoutNode<'dom>: Copy + Debug + NodeInfo + Send + Sync {
     unsafe fn dangerous_dom_parent(self) -> Option<Self>;
 
     /// Returns access to the flat tree parent node of this node. This takes
-    /// into account shadow tree children and slottables. For that use
-    /// [`Self::dangerous_flat_tree_parent`].
+    /// into account shadow tree children and slottables.
     ///
     /// # Safety
     ///
@@ -89,6 +88,17 @@ pub trait LayoutNode<'dom>: Copy + Debug + NodeInfo + Send + Sync {
     /// okay to explicitly access the parent node while any layout worker threads
     /// are running.
     unsafe fn dangerous_flat_tree_parent(self) -> Option<Self>;
+
+    /// Returns access to the flat tree parent node of this node considering pseudo
+    /// elements. The parent of a pseudo-element is found by removing the innermost
+    /// pseudo-element from its pseudo-element chain.
+    ///
+    /// # Safety
+    ///
+    /// This should only ever be called from the main script thread. It is never
+    /// okay to explicitly access the parent node while any layout worker threads
+    /// are running.
+    unsafe fn dangerous_flat_tree_parent_considering_pseudos(self) -> Option<Self>;
 
     /// Get the layout data of this node, attempting to downcast it to the desired type.
     /// Returns None if there is no layout data or it isn't of the desired type.
@@ -230,6 +240,9 @@ pub trait LayoutNode<'dom>: Copy + Debug + NodeInfo + Send + Sync {
 
     /// Return the table rowspan property if it is an element that supports it.
     fn table_rowspan(&self) -> Option<u32>;
+
+    /// Return the textarea rows and cols properties if it is an element that supports it.
+    fn textarea_size(&self) -> Option<TextAreaSize>;
 
     /// Whether this is a container for the text within a single-line text input. This
     /// is used to solve the special case of line height for a text entry widget.

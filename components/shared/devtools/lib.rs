@@ -36,6 +36,7 @@ use servo_base::generic_channel::GenericSender;
 pub use servo_base::id::WorkerId;
 use servo_base::id::{BrowsingContextId, PipelineId, WebViewId};
 use servo_url::ServoUrl;
+use uuid::Uuid;
 
 // Information would be attached to NewGlobal to be received and show in devtools.
 // Extend these fields if we need more information.
@@ -78,7 +79,7 @@ pub enum ChromeToDevtoolsControlMsg {
     ServerExitMsg,
     /// A network event occurred (request, reply, etc.). The actor with the
     /// provided name should be notified.
-    NetworkEvent(String, NetworkEvent),
+    NetworkEvent(Uuid, NetworkEvent),
     /// Perform a memory report.
     CollectMemoryReport(ReportsChan),
 }
@@ -167,7 +168,7 @@ pub struct ObjectPreview {
     pub entries: Option<Vec<(DebuggerValue, DebuggerValue)>>,
     pub own_properties: Option<Vec<PropertyDescriptor>>,
     pub own_properties_length: Option<u32>,
-    pub function: Option<FunctionPreview>,
+    pub function: Option<Box<FunctionPreview>>,
     pub array_length: Option<u32>,
     pub items: Option<Vec<DebuggerValue>>,
 }
@@ -429,6 +430,9 @@ pub enum DevtoolScriptControlMsg {
     ),
     /// Get a unique XPath selector for the node.
     GetXPath(PipelineId, String, GenericSender<String>),
+    /// Get the computed background color of the node or
+    /// its nearest ancestor with a non-transparent background.
+    GetBackgroundColor(PipelineId, String, GenericSender<Vec<f32>>),
     /// Get inner/outer HTML on a node.
     GetInnerOrOuterHTML(
         PipelineId,
@@ -464,6 +468,8 @@ pub enum DevtoolScriptControlMsg {
     GoForward(PipelineId),
     /// Direct the given pipeline to reload the current page.
     Reload(PipelineId),
+    /// Retrieve the favicon bytes for the given pipeline.
+    GetFavicon(PipelineId, GenericSender<Option<Vec<u8>>>),
     /// Gets the list of all allowed CSS rules and possible values.
     GetCssDatabase(GenericSender<HashMap<String, CssDatabaseProperty>>),
     /// Simulates a light or dark color scheme for the given pipeline
@@ -581,11 +587,20 @@ pub struct HttpRequest {
 }
 
 #[derive(Debug, PartialEq, MallocSizeOf)]
+pub struct HttpResponseBody {
+    pub data: bytes::Bytes,
+    pub truncated: bool,
+    /// Total number of (decompressed) bytes received from the network,
+    /// including any bytes that were dropped due to the truncation limit.
+    /// When `truncated` is false this equals `data.len()`.
+    pub content_size: usize,
+}
+
+#[derive(Debug, PartialEq, MallocSizeOf)]
 pub struct HttpResponse {
-    #[ignore_malloc_size_of = "Http type"]
     pub headers: Option<HeaderMap>,
     pub status: HttpStatus,
-    pub body: Option<bytes::Bytes>,
+    pub body: Option<HttpResponseBody>,
     pub from_cache: bool,
     pub pipeline_id: PipelineId,
     pub browsing_context_id: BrowsingContextId,

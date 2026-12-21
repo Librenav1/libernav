@@ -3,22 +3,24 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 
+use atomic_refcell::{AtomicRef, AtomicRefCell};
 use bytes::Bytes;
 use dom_struct::dom_struct;
 use euclid::default::Point2D;
 use html5ever::{LocalName, Prefix, QualName, local_name, ns};
 use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
+use layout_api::BoxAreaType;
 use mime::{self, Mime};
 use net_traits::image_cache::{
-    Image, ImageCache, ImageCacheResult, ImageLoadListener, ImageOrMetadataAvailable,
-    ImageResponse, PendingImageId,
+    Image, ImageCache, ImageCacheResult, ImageOrMetadataAvailable, ImageResponse, PendingImageId,
 };
 use net_traits::request::{CorsSettings, Destination, Initiator, RequestId};
 use net_traits::{
-    FetchMetadata, FetchResponseMsg, Metadata, NetworkError, ReferrerPolicy, ResourceFetchTiming,
+    FetchMetadata, FetchResponseMsg, NetworkError, ReferrerPolicy, ResourceFetchTiming,
 };
 use num_traits::ToPrimitive;
 use pixels::{CorsStatus, ImageMetadata, Snapshot};
@@ -26,14 +28,17 @@ use script_bindings::cell::DomRefCell;
 use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_url::ServoUrl;
 use servo_url::origin::MutableOrigin;
-use style::attr::{AttrValue, LengthOrPercentageOrAuto};
+use style::Atom;
+use style::attr::{AttrValue, LengthOrPercentageOrAuto, parse_unsigned_integer};
 
 use crate::dom::activation::Activatable;
+use crate::dom::bindings::cell::AtomicSafeBorrowMut;
 use crate::dom::bindings::codegen::Bindings::DOMRectBinding::DOMRect_Binding::DOMRectMethods;
 use crate::dom::bindings::codegen::Bindings::ElementBinding::Element_Binding::ElementMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLImageElementBinding::HTMLImageElementMethods;
 use crate::dom::bindings::codegen::Bindings::MouseEventBinding::MouseEventMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::Node_Binding::NodeMethods;
+use crate::dom::bindings::codegen::Bindings::ShadowRootBinding::ShadowRootMethods;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::inheritance::Castable;
@@ -113,7 +118,8 @@ struct ImageRequest {
 #[dom_struct]
 pub(crate) struct HTMLImageElement {
     htmlelement: HTMLElement,
-    current_request: DomRefCell<Box<ImageRequest>>,
+    #[custom_trace]
+    current_request: AtomicRefCell<Box<ImageRequest>>,
     pending_request: DomRefCell<Option<Box<ImageRequest>>>,
     form_owner: MutNullableDom<HTMLFormElement>,
     source_set: DomRefCell<SourceSet>,
@@ -175,8 +181,6 @@ struct ImageContext {
     id: PendingImageId,
     /// Used to mark abort
     aborted: bool,
-    /// The document associated with this request
-    doc: Trusted<Document>,
     url: ServoUrl,
     element: Trusted<HTMLImageElement>,
 }
@@ -186,25 +190,20 @@ impl FetchResponseListener for ImageContext {
         !self.aborted
     }
 
-    fn process_request_body(&mut self, _: RequestId) {}
+    fn process_request_body(&mut self, _: &GlobalScope, _: RequestId) {}
 
     fn process_response(
         &mut self,
         _: &mut JSContext,
+        _: &GlobalScope,
         request_id: RequestId,
         metadata: Result<FetchMetadata, NetworkError>,
     ) {
         debug!("got {:?} for {:?}", metadata.as_ref().map(|_| ()), self.url);
-        self.image_cache.notify_pending_response(
-            self.id,
-            FetchResponseMsg::ProcessResponse(request_id, metadata.clone()),
-        );
-
-        let metadata: Option<Metadata> = metadata.ok().map(Into::into);
 
         // Step 14.5 of https://html.spec.whatwg.org/multipage/#img-environment-changes
-        if let Some(metadata) = metadata.as_ref() &&
-            let Some(ref content_type) = metadata.content_type
+        if let Ok(fetch_metadata) = metadata.as_ref() &&
+            let Some(ref content_type) = fetch_metadata.metadata().content_type
         {
             let mime: Mime = content_type.clone().into_inner().into();
             if mime.type_() == mime::MULTIPART && mime.subtype().as_str() == "x-mixed-replace" {
@@ -212,17 +211,28 @@ impl FetchResponseListener for ImageContext {
             }
         }
 
-        // The HTTP status code is ignored here. Ok NetworkError is treated
-        // as real error
-        self.status = match metadata.as_ref().map(|m| m.status.clone()) {
-            None => Err(NetworkError::ResourceLoadError(
+        // The HTTP status code is ignored here. Only NetworkError is treated as real error.
+        self.status = if metadata.is_ok() {
+            Ok(())
+        } else {
+            Err(NetworkError::ResourceLoadError(
                 "No http status code received".to_owned(),
-            )),
-            Some(_) => Ok(()),
+            ))
         };
+
+        self.image_cache.notify_pending_response(
+            self.id,
+            FetchResponseMsg::ProcessResponse(request_id, metadata),
+        );
     }
 
-    fn process_response_chunk(&mut self, _: &mut JSContext, request_id: RequestId, payload: Bytes) {
+    fn process_response_chunk(
+        &mut self,
+        _: &mut JSContext,
+        _: &GlobalScope,
+        request_id: RequestId,
+        payload: Bytes,
+    ) {
         if self.status.is_ok() {
             self.image_cache.notify_pending_response(
                 self.id,
@@ -234,6 +244,7 @@ impl FetchResponseListener for ImageContext {
     fn process_response_eof(
         self,
         cx: &mut JSContext,
+        global: &GlobalScope,
         request_id: RequestId,
         response: Result<(), NetworkError>,
         timing: ResourceFetchTiming,
@@ -242,16 +253,16 @@ impl FetchResponseListener for ImageContext {
             self.id,
             FetchResponseMsg::ProcessResponseEOF(request_id, response.clone(), timing.clone()),
         );
-        network_listener::submit_timing(cx, &self, &response, &timing);
+        network_listener::submit_timing(cx, global, &self, &response, &timing);
     }
 
     fn process_csp_violations(
         &mut self,
         cx: &mut JSContext,
+        global: &GlobalScope,
         _request_id: RequestId,
         violations: Vec<Violation>,
     ) {
-        let global = &self.resource_timing_global();
         let elem = self.element.root();
         let source_position = elem
             .upcast::<Element>()
@@ -269,14 +280,7 @@ impl FetchResponseListener for ImageContext {
 
 impl ResourceTimingListener for ImageContext {
     fn resource_timing_information(&self) -> (InitiatorType, ServoUrl) {
-        (
-            InitiatorType::LocalName("img".to_string()),
-            self.url.clone(),
-        )
-    }
-
-    fn resource_timing_global(&self) -> DomRoot<GlobalScope> {
-        self.doc.root().global()
+        (InitiatorType::LocalName("img".into()), self.url.clone())
     }
 }
 
@@ -284,11 +288,11 @@ impl ResourceTimingListener for ImageContext {
 impl HTMLImageElement {
     /// Update the current image with a valid URL.
     fn fetch_image(&self, cx: &mut JSContext, img_url: &ServoUrl) {
-        let window = self.owner_window();
+        let window = self.owner_window_unrooted(cx.no_gc());
 
         let cache_result = window.image_cache().get_cached_image_status(
             img_url.clone(),
-            window.origin().immutable().clone(),
+            window.origin().immutable(),
             cors_setting_for_element(self.upcast()),
         );
 
@@ -321,7 +325,7 @@ impl HTMLImageElement {
         let trusted_node = Trusted::new(self);
         let generation = self.generation_id();
         let window = self.owner_window();
-        let callback = window.register_image_cache_listener(id, move |response, _| {
+        window.register_image_cache_listener(id, move |response, _| {
             let trusted_node = trusted_node.clone();
             let window = trusted_node.root().owner_window();
             let callback_type = change_type.clone();
@@ -350,12 +354,6 @@ impl HTMLImageElement {
                 }
             }));
         });
-
-        window.image_cache().add_listener(ImageLoadListener::new(
-            callback,
-            window.pipeline_id(),
-            id,
-        ));
     }
 
     fn fetch_request(&self, img_url: &ServoUrl, id: PendingImageId) {
@@ -367,7 +365,6 @@ impl HTMLImageElement {
             status: Ok(()),
             id,
             aborted: false,
-            doc: Trusted::new(&document),
             element: Trusted::new(self),
             url: img_url.clone(),
         };
@@ -398,7 +395,7 @@ impl HTMLImageElement {
     // Steps common to when an image has been loaded.
     fn handle_loaded_image(&self, cx: &mut JSContext, image: Image, url: ServoUrl) {
         {
-            let mut current_request = self.current_request.borrow_mut();
+            let mut current_request = self.current_request.safe_borrow_mut(cx.no_gc());
             current_request.metadata = Some(image.metadata());
             current_request.final_url = Some(url);
             current_request.image = Some(image);
@@ -406,12 +403,29 @@ impl HTMLImageElement {
             current_request.load_time = Some(CrossProcessInstant::now());
         }
 
-        self.pending_request.borrow_mut().take();
+        self.pending_request.safe_borrow_mut(cx.no_gc()).take();
 
         LoadBlocker::terminate(cx, &self.current_request.borrow().blocker);
         // Mark the node dirty
         self.upcast::<Node>().dirty(cx.no_gc(), NodeDamage::Other);
         self.resolve_image_decode_promises(cx);
+    }
+
+    fn fire_event_including_host(&self, cx: &mut JSContext, event: Atom) {
+        // https://html.spec.whatwg.org/multipage/#image-button-state-(type=image)
+        // This is the case for an `<input type="image">` where in the shadow
+        // tree of that `<input>` element we use an `<img>`
+        let node = self.upcast::<Node>();
+        if node.is_in_ua_widget() &&
+            let Some(containing_shadow_root) = node.containing_shadow_root()
+        {
+            containing_shadow_root
+                .Host()
+                .upcast::<EventTarget>()
+                .fire_event(cx, event);
+        } else {
+            self.upcast::<EventTarget>().fire_event(cx, event);
+        }
     }
 
     /// <https://html.spec.whatwg.org/multipage/#update-the-image-data>
@@ -437,8 +451,8 @@ impl HTMLImageElement {
                 // and height, and image request is the current request, prepare image request for
                 // presentation given the img element and set image request's state to partially
                 // available.
-                self.current_request.borrow_mut().state = State::PartiallyAvailable;
-                self.current_request.borrow_mut().metadata = Some(meta);
+                self.current_request.safe_borrow_mut(cx.no_gc()).state = State::PartiallyAvailable;
+                self.current_request.safe_borrow_mut(cx.no_gc()).metadata = Some(meta);
                 (false, false)
             },
             (ImageResponse::MetadataLoaded(_), ImageRequestPhase::Pending) => {
@@ -446,7 +460,7 @@ impl HTMLImageElement {
                 // and image request is the pending request, set image request's state to partially
                 // available.
                 self.pending_request
-                    .borrow_mut()
+                    .safe_borrow_mut(cx.no_gc())
                     .get_or_insert_default()
                     .state = State::PartiallyAvailable;
                 (false, false)
@@ -478,13 +492,16 @@ impl HTMLImageElement {
                 // Step 2. Upgrade the pending request to the current request.
                 // This is written this way as otherwise crown complains
                 if self.pending_request.borrow().is_some() {
-                    *self.current_request.borrow_mut() =
-                        self.pending_request.borrow_mut().take().unwrap();
+                    *self.current_request.safe_borrow_mut(cx.no_gc()) = self
+                        .pending_request
+                        .safe_borrow_mut(cx.no_gc())
+                        .take()
+                        .unwrap();
                 }
                 self.image_request.set(ImageRequestPhase::Current);
 
                 // Step 3. Set the current request's state to broken.
-                self.current_request.borrow_mut().state = State::Broken;
+                self.current_request.safe_borrow_mut(cx.no_gc()).state = State::Broken;
 
                 self.load_broken_image_icon(cx.no_gc());
 
@@ -495,15 +512,15 @@ impl HTMLImageElement {
 
         // Fire image.onload and loadend
         if trigger_image_load {
+            self.fire_event_including_host(cx, atom!("load"));
             // TODO: https://html.spec.whatwg.org/multipage/#fire-a-progress-event-or-event
-            self.upcast::<EventTarget>().fire_event(cx, atom!("load"));
             self.upcast::<EventTarget>()
                 .fire_event(cx, atom!("loadend"));
         }
 
         // Fire image.onerror
         if trigger_image_error {
-            self.upcast::<EventTarget>().fire_event(cx, atom!("error"));
+            self.fire_event_including_host(cx, atom!("error"));
             self.upcast::<EventTarget>()
                 .fire_event(cx, atom!("loadend"));
         }
@@ -521,7 +538,9 @@ impl HTMLImageElement {
     ) {
         match image {
             ImageResponse::Loaded(image, url) => {
-                if let Some(pending_request) = self.pending_request.borrow_mut().as_mut() {
+                if let Some(pending_request) =
+                    self.pending_request.safe_borrow_mut(cx.no_gc()).as_mut()
+                {
                     pending_request.metadata = Some(image.metadata());
                     pending_request.final_url = Some(url);
                     pending_request.image = Some(image);
@@ -545,7 +564,7 @@ impl HTMLImageElement {
             },
             ImageResponse::MetadataLoaded(meta) => {
                 self.pending_request
-                    .borrow_mut()
+                    .safe_borrow_mut(cx.no_gc())
                     .get_or_insert_default()
                     .metadata = Some(meta);
             },
@@ -568,7 +587,7 @@ impl HTMLImageElement {
                 if let Some(pending_request) = &*self.pending_request.borrow() {
                     LoadBlocker::terminate(cx, &pending_request.blocker);
                 }
-                self.pending_request.borrow_mut().take();
+                self.pending_request.safe_borrow_mut(cx.no_gc()).take();
             },
         };
 
@@ -582,12 +601,12 @@ impl HTMLImageElement {
     fn init_image_request(
         &self,
         cx: &mut JSContext,
-        request: &DomRefCell<Box<ImageRequest>>,
+        request: &AtomicRefCell<Box<ImageRequest>>,
         url: &ServoUrl,
         src: &USVString,
     ) {
         {
-            let mut request = request.borrow_mut();
+            let mut request = request.safe_borrow_mut(cx.no_gc());
             request.parsed_url = Some(url.clone());
             request.source_url = Some(src.clone());
             request.image = None;
@@ -595,7 +614,10 @@ impl HTMLImageElement {
         }
         let document = self.owner_document();
         LoadBlocker::terminate(cx, &request.borrow().blocker);
-        *request.borrow_mut().blocker.borrow_mut() =
+        *request
+            .safe_borrow_mut(cx.no_gc())
+            .blocker
+            .safe_borrow_mut(cx.no_gc()) =
             Some(LoadBlocker::new(&document, LoadType::Image(url.clone())));
     }
 
@@ -628,7 +650,8 @@ impl HTMLImageElement {
             .as_mut()
             .expect("Just created a request")
             .blocker
-            .borrow_mut() = Some(LoadBlocker::new(&document, LoadType::Image(url.clone())));
+            .safe_borrow_mut(cx.no_gc()) =
+            Some(LoadBlocker::new(&document, LoadType::Image(url.clone())));
     }
 
     /// <https://html.spec.whatwg.org/multipage/#update-the-image-data>
@@ -686,7 +709,7 @@ impl HTMLImageElement {
                             selected_source,
                         );
                         self.pending_request
-                            .borrow_mut()
+                            .safe_borrow_mut(cx.no_gc())
                             .as_mut()
                             .expect("Just created a pending request")
                             .current_pixel_density = Some(selected_pixel_density);
@@ -701,8 +724,9 @@ impl HTMLImageElement {
                             image_url,
                             selected_source,
                         );
-                        self.current_request.borrow_mut().current_pixel_density =
-                            Some(selected_pixel_density);
+                        self.current_request
+                            .safe_borrow_mut(cx.no_gc())
+                            .current_pixel_density = Some(selected_pixel_density);
                         self.reject_image_decode_promises(cx);
                     },
                     (_, _) => {
@@ -717,7 +741,7 @@ impl HTMLImageElement {
                             selected_source,
                         );
                         self.pending_request
-                            .borrow_mut()
+                            .safe_borrow_mut(cx.no_gc())
                             .as_mut()
                             .expect("Just created a pending image request")
                             .current_pixel_density = Some(selected_pixel_density);
@@ -735,7 +759,7 @@ impl HTMLImageElement {
         // results from selecting an image source, respectively.
         let Some((selected_source, selected_pixel_density)) = self
             .source_set
-            .borrow_mut()
+            .safe_borrow_mut(cx.no_gc())
             .select_image_source(cx.no_gc(), self.upcast::<Element>())
         else {
             // Step 11. If selected source is null, then:
@@ -757,7 +781,7 @@ impl HTMLImageElement {
                     // Step 11.2.1. Change the current request's current URL to the empty string.
                     {
                         let mut current_request =
-                            this.current_request.borrow_mut();
+                            this.current_request.safe_borrow_mut(cx.no_gc());
                         current_request.source_url = None;
                         current_request.parsed_url = None;
                     }
@@ -780,7 +804,7 @@ impl HTMLImageElement {
 
         // Step 12. Let urlString be the result of encoding-parsing-and-serializing a URL given
         // selected source, relative to the element's node document.
-        let Ok(image_url) = self.owner_document().base_url().join(&selected_source) else {
+        let Ok(image_url) = self.owner_document().encoding_parse_a_url(&selected_source) else {
             // Step 13. If urlString is failure, then:
 
             // Step 13.1. Abort the image request for the current request and the pending request.
@@ -804,7 +828,7 @@ impl HTMLImageElement {
                     // Step 13.4.1. Change the current request's current URL to selected source.
                     {
                         let mut current_request =
-                            this.current_request.borrow_mut();
+                            this.current_request.safe_borrow_mut(cx.no_gc());
                         current_request.source_url = Some(selected_source);
                         current_request.parsed_url = None;
                     }
@@ -836,6 +860,12 @@ impl HTMLImageElement {
             // TODO Step 1.4. Queue a microtask to continue this algorithm.
         }
 
+        // TODO(https://github.com/whatwg/html/issues/8207): Add spec step once spec is aligned
+        // with implementations
+        self.source_set
+            .safe_borrow_mut(cx.no_gc())
+            .update_source_set(cx.no_gc(), self.upcast::<Element>());
+
         // Step 2. If the user agent cannot support images, or its support for images has been
         // disabled, then abort the image request for the current request and the pending request,
         // set the current request's state to unavailable, set the pending request to null, and
@@ -844,7 +874,7 @@ impl HTMLImageElement {
 
         // Always first set the current request to unavailable, ensuring img.complete is false.
         // <https://html.spec.whatwg.org/multipage/#when-to-obtain-images>
-        self.current_request.borrow_mut().state = State::Unavailable;
+        self.current_request.safe_borrow_mut(cx.no_gc()).state = State::Unavailable;
 
         // TODO Step 3. Let previousURL be the current request's current URL.
 
@@ -866,7 +896,7 @@ impl HTMLImageElement {
 
         // Step 6. Set the element's last selected source to selected source.
         self.last_selected_source
-            .borrow_mut()
+            .safe_borrow_mut(cx.no_gc())
             .clone_from(&selected_source);
 
         // Step 7. If selected source is not null, then:
@@ -874,7 +904,7 @@ impl HTMLImageElement {
             // Step 7.1. Let urlString be the result of encoding-parsing-and-serializing a URL given
             // selected source, relative to the element's node document.
             // Step 7.2. If urlString is failure, then abort this inner set of steps.
-            if let Ok(image_url) = self.owner_document().base_url().join(&selected_source) {
+            if let Ok(image_url) = self.owner_document().encoding_parse_a_url(&selected_source) {
                 // Step 7.3. Let key be a tuple consisting of urlString, the img element's
                 // crossorigin attribute's mode, and, if that mode is not No CORS, the node
                 // document's origin.
@@ -899,7 +929,7 @@ impl HTMLImageElement {
 
                     // Step 7.4.4. Set the current request to a new image request whose image data
                     // is that of the entry and whose state is completely available.
-                    let mut current_request = self.current_request.borrow_mut();
+                    let mut current_request = self.current_request.safe_borrow_mut(cx.no_gc());
                     current_request.metadata = Some(image.metadata());
                     current_request.image = Some(image);
                     current_request.final_url = Some(image_url.clone());
@@ -928,7 +958,7 @@ impl HTMLImageElement {
                             // Step 7.4.7.2. Set the current request's current URL to urlString.
                             {
                                 let mut current_request =
-                                    this.current_request.borrow_mut();
+                                    this.current_request.safe_borrow_mut(cx.no_gc());
                                 current_request.source_url = Some(selected_source);
                                 current_request.parsed_url = Some(image_url);
                                 current_request.load_time = Some(CrossProcessInstant::now());
@@ -937,7 +967,7 @@ impl HTMLImageElement {
                             // Step 7.4.7.3. If maybe omit events is not set or previousURL is not
                             // equal to urlString, then fire an event named load at the img element.
                             // TODO: Add missing `maybe omit events` flag and previousURL.
-                            this.upcast::<EventTarget>().fire_event(cx, atom!("load"));
+                            this.fire_event_including_host(cx, atom!("load"));
                         }));
 
                     // Step 7.4.8. Abort the update the image data algorithm.
@@ -945,12 +975,6 @@ impl HTMLImageElement {
                 }
             }
         }
-
-        // TODO(https://github.com/whatwg/html/issues/8207): Add spec step once spec is aligned
-        // with implementations
-        self.source_set
-            .borrow_mut()
-            .update_source_set(cx.no_gc(), self.upcast::<Element>());
 
         // Step 8. Queue a microtask to perform the rest of this algorithm, allowing the task that
         // invoked this algorithm to continue.
@@ -989,7 +1013,7 @@ impl HTMLImageElement {
         // results from selecting an image source, respectively.
         let Some((selected_source, selected_pixel_density)) = self
             .source_set
-            .borrow_mut()
+            .safe_borrow_mut(cx.no_gc())
             .select_image_source(cx.no_gc(), self.upcast::<Element>())
         else {
             // Step 4. If selected source is null, then return.
@@ -1027,7 +1051,7 @@ impl HTMLImageElement {
         // Step 6. Let urlString be the result of encoding-parsing-and-serializing a URL given
         // selected source, relative to the element's node document.
         // Step 7. If urlString is failure, then return.
-        let Ok(image_url) = document.base_url().join(&selected_source) else {
+        let Ok(image_url) = document.encoding_parse_a_url(&selected_source) else {
             return;
         };
 
@@ -1040,7 +1064,7 @@ impl HTMLImageElement {
         let window = self.owner_window();
         let cache_result = window.image_cache().get_cached_image_status(
             image_url.clone(),
-            window.origin().immutable().clone(),
+            window.origin().immutable(),
             cors_setting_for_element(self.upcast()),
         );
 
@@ -1116,7 +1140,7 @@ impl HTMLImageElement {
             );
         } else {
             self.image_decode_promises
-                .borrow_mut()
+                .safe_borrow_mut(cx.no_gc())
                 .push(promise.to_traced());
         }
     }
@@ -1136,7 +1160,9 @@ impl HTMLImageElement {
             .map(|promise| TrustedPromise::from(&promise.root(cx)))
             .collect();
 
-        self.image_decode_promises.borrow_mut().clear();
+        self.image_decode_promises
+            .safe_borrow_mut(cx.no_gc())
+            .clear();
 
         self.owner_global()
             .task_manager()
@@ -1163,7 +1189,9 @@ impl HTMLImageElement {
             .map(|promise| TrustedPromise::from(&promise.root(cx)))
             .collect();
 
-        self.image_decode_promises.borrow_mut().clear();
+        self.image_decode_promises
+            .safe_borrow_mut(cx.no_gc())
+            .clear();
 
         self.owner_global()
             .task_manager()
@@ -1202,10 +1230,10 @@ impl HTMLImageElement {
 
                 // Step 16.2. Set the img element's last selected source to selected source and the
                 // img element's current pixel density to selected pixel density.
-                *this.last_selected_source.borrow_mut() = Some(selected_source);
+                *this.last_selected_source.safe_borrow_mut(cx.no_gc()) = Some(selected_source);
 
 
-                if let Some(pending_request) = &mut *this.pending_request.borrow_mut() {
+                if let Some(pending_request) = &mut *this.pending_request.safe_borrow_mut(cx.no_gc()) {
                     // Step 16.3. Set the image request's state to completely available.
                     pending_request.state = State::CompletelyAvailable;
 
@@ -1219,7 +1247,7 @@ impl HTMLImageElement {
                     log::error!("Pending request was null");
                     return
                 }
-                *this.current_request.borrow_mut() = this.pending_request.borrow_mut().take().expect("Should have a pending request");
+                *this.current_request.safe_borrow_mut(cx.no_gc()) = this.pending_request.safe_borrow_mut(cx.no_gc()).take().expect("Should have a pending request");
 
 
                 this.abort_request(cx, State::Unavailable, ImageRequestPhase::Pending);
@@ -1254,7 +1282,7 @@ impl HTMLImageElement {
         HTMLImageElement {
             htmlelement: HTMLElement::new_inherited(local_name, prefix, document),
             image_request: Cell::new(ImageRequestPhase::Current),
-            current_request: DomRefCell::new(Box::new(ImageRequest {
+            current_request: AtomicRefCell::new(Box::new(ImageRequest {
                 state: State::Unavailable,
                 parsed_url: None,
                 source_url: None,
@@ -1284,9 +1312,9 @@ impl HTMLImageElement {
         proto: Option<HandleObject>,
         creator: ElementCreator,
     ) -> DomRoot<HTMLImageElement> {
-        let image_element = Node::reflect_node_with_proto(
+        let image_element = Node::reflect_weak_referenceable_node_with_proto(
             cx,
-            Box::new(HTMLImageElement::new_inherited(
+            Rc::new(HTMLImageElement::new_inherited(
                 local_name, prefix, document, creator,
             )),
             document,
@@ -1348,8 +1376,8 @@ impl HTMLImageElement {
             return;
         };
 
-        self.current_request.borrow_mut().metadata = Some(broken_image_icon.metadata);
-        self.current_request.borrow_mut().image = Some(Image::Raster(broken_image_icon));
+        self.current_request.safe_borrow_mut(no_gc).metadata = Some(broken_image_icon.metadata);
+        self.current_request.safe_borrow_mut(no_gc).image = Some(Image::Raster(broken_image_icon));
         self.upcast::<Node>().dirty(no_gc, NodeDamage::Other);
     }
 
@@ -1362,8 +1390,114 @@ impl HTMLImageElement {
             .ok()
     }
 
-    pub(crate) fn set_dimension_attribute_source(&self, value: Option<&Element>) {
-        self.dimension_attribute_source.set(value)
+    pub(crate) fn set_dimension_attribute_source(&self, no_gc: &NoGC, value: Option<&Element>) {
+        self.dimension_attribute_source.set(value);
+        self.upcast::<Node>().dirty(no_gc, NodeDamage::Other);
+        self.upcast::<Element>().dirty_presentational_hints();
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#img-available>
+    fn image_is_available(&self) -> bool {
+        // > When an image request's state is either partially available
+        // > or completely available, the image request is said to be available.
+        matches!(
+            self.current_request.borrow().state,
+            State::PartiallyAvailable | State::CompletelyAvailable
+        )
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#img-dimensions>
+    fn dimensions(&self, cx: &mut JSContext) -> (u32, u32) {
+        // Step 2. If image is available, then set naturalDimensions to
+        // image's density-corrected natural width and height.
+        let natural_dimensions = if self.image_is_available() {
+            Some(self.density_corrected_natural_width_and_height())
+        } else {
+            // Step 1. Let naturalDimensions be null.
+            None
+        };
+        // Step 3. Return the result of determining the dimensions of image given naturalDimensions.
+        Self::determine_dimensions(cx, self.upcast(), natural_dimensions)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#determine-dimensions>
+    pub(crate) fn determine_dimensions(
+        cx: &mut JSContext,
+        element: &Element,
+        natural_dimensions: Option<(u32, u32)>,
+    ) -> (u32, u32) {
+        // Step 1. If element is being rendered,
+        // then return the width and height of element's content box, in CSS pixels. [CSS]
+        // Transforms don't change the content box size, only map it to a new coordinate system.
+        // <https://drafts.csswg.org/css-transforms-1/#transform-rendering>
+        if let Some(content_box) =
+            element
+                .owner_window()
+                .box_area_query(cx, element.upcast(), BoxAreaType::Content, true)
+        {
+            return (
+                content_box.size.width.to_px() as u32,
+                content_box.size.height.to_px() as u32,
+            );
+        }
+        // Step 2. Let width and height be 0.
+        // Step 3. If naturalDimensions is not null,
+        // then set width to naturalDimensions's width and height to naturalDimensions's height.
+        let (mut width, mut height) = natural_dimensions.unwrap_or_default();
+        // Step 4. If element has a width attribute:
+        if let Some(width_value) = element.get_attribute_string_ref(&local_name!("width")) {
+            // Step 4.1. Let attributeWidth be the result of parsing that attribute's value.
+            // Step 4.2. If attributeWidth is not an error, then set width to attributeWidth.
+            if let Ok(attribute_width) =
+                parse_unsigned_integer(width_value.as_attr_ref().value().as_ref().chars())
+            {
+                width = attribute_width;
+            }
+        }
+        // Step 5. If element has a height attribute:
+        if let Some(height_value) = element.get_attribute_string_ref(&local_name!("height")) {
+            // Step 5.1. Let attributeHeight be the result of parsing that attribute's value.
+            // Step 5.2. If attributeHeight is not an error, then set height to attributeHeight.
+            if let Ok(attribute_height) =
+                parse_unsigned_integer(height_value.as_attr_ref().value().as_ref().chars())
+            {
+                height = attribute_height;
+            }
+        }
+        // Step 6. Return a width of width and a height of height, in CSS pixels.
+        (width, height)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#density-corrected-intrinsic-width-and-height>
+    fn density_corrected_natural_width_and_height(&self) -> (u32, u32) {
+        // Step 1. Let density be img's current request's current pixel density.
+        let current_request = self.current_request.borrow();
+        let density = current_request.current_pixel_density.unwrap_or(1f64);
+
+        // Step 2. Let dimensions be img's current request's preferred density-corrected dimensions.
+        // TODO
+
+        // Step 3. If dimensions is not null,
+        // then set dimensions's width to dimensions's width divided by density,
+        // set dimensions's height to dimensions's height divided by density,
+        // and return dimensions.
+        // TODO
+
+        // Step 4. Let intrinsicWidth, intrinsicHeight, and intrinsicRatio be img's intrinsic width,
+        // intrinsic height, and intrinsic aspect ratio, if any, respectively.
+        // Step 5. If intrinsicWidth is not absent, then set intrinsicWidth to intrinsicWidth divided by density.
+        // Step 6. If intrinsicHeight is not absent, then set intrinsicHeight to intrinsicHeight divided by density.
+        // Step 7. Return the result of applying the default sizing algorithm with intrinsicWidth,
+        // intrinsicHeight, and intrinsicRatio, using a default object size of 300 by 150.
+        let intrinsic_width = current_request
+            .metadata
+            .map(|metadata| (metadata.width as f64 / density) as u32)
+            .unwrap_or(300);
+        let intrinsic_height = current_request
+            .metadata
+            .map(|metadata| (metadata.height as f64 / density) as u32)
+            .unwrap_or(150);
+        (intrinsic_width, intrinsic_height)
     }
 }
 
@@ -1421,9 +1555,10 @@ impl MicrotaskRunnable for ImageElementMicrotask {
 }
 
 impl<'dom> LayoutDom<'dom, HTMLImageElement> {
-    #[expect(unsafe_code)]
-    fn current_request(self) -> &'dom ImageRequest {
-        unsafe { self.unsafe_get().current_request.borrow_for_layout() }
+    fn current_request(self) -> AtomicRef<'dom, ImageRequest> {
+        AtomicRef::map(self.unsafe_get().current_request.borrow(), |request| {
+            &**request
+        })
     }
 
     #[expect(unsafe_code)]
@@ -1562,22 +1697,18 @@ impl HTMLImageElementMethods<crate::DomTypeHolder> for HTMLImageElement {
     make_bool_setter!(SetIsMap, "ismap");
 
     // <https://html.spec.whatwg.org/multipage/#dom-img-width>
-    fn Width(&self) -> u32 {
-        let node = self.upcast::<Node>();
-        node.content_box()
-            .map(|rect| rect.size.width.to_px() as u32)
-            .unwrap_or_else(|| self.NaturalWidth())
+    fn Width(&self, cx: &mut JSContext) -> u32 {
+        // > The width getter steps are to return the width of this's dimensions.
+        self.dimensions(cx).0
     }
 
     // <https://html.spec.whatwg.org/multipage/#dom-img-width>
     make_dimension_uint_setter!(SetWidth, "width");
 
     // <https://html.spec.whatwg.org/multipage/#dom-img-height>
-    fn Height(&self) -> u32 {
-        let node = self.upcast::<Node>();
-        node.content_box()
-            .map(|rect| rect.size.height.to_px() as u32)
-            .unwrap_or_else(|| self.NaturalHeight())
+    fn Height(&self, cx: &mut JSContext) -> u32 {
+        // > The height getter steps are to return the height of this's dimensions.
+        self.dimensions(cx).1
     }
 
     // <https://html.spec.whatwg.org/multipage/#dom-img-height>
@@ -1585,30 +1716,26 @@ impl HTMLImageElementMethods<crate::DomTypeHolder> for HTMLImageElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-img-naturalwidth>
     fn NaturalWidth(&self) -> u32 {
-        let request = self.current_request.borrow();
-        if matches!(request.state, State::Broken) {
+        // Step 1. If the image is not available, then return 0.
+        if !self.image_is_available() {
             return 0;
         }
 
-        let pixel_density = request.current_pixel_density.unwrap_or(1f64);
-        match request.metadata {
-            Some(ref metadata) => (metadata.width as f64 / pixel_density) as u32,
-            None => 0,
-        }
+        // Step 2. Return the respective component of the image's
+        // density-corrected natural width and height, in CSS pixels. [CSS]
+        self.density_corrected_natural_width_and_height().0
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-img-naturalheight>
     fn NaturalHeight(&self) -> u32 {
-        let request = self.current_request.borrow();
-        if matches!(request.state, State::Broken) {
+        // Step 1. If the image is not available, then return 0.
+        if !self.image_is_available() {
             return 0;
         }
 
-        let pixel_density = request.current_pixel_density.unwrap_or(1f64);
-        match request.metadata {
-            Some(ref metadata) => (metadata.height as f64 / pixel_density) as u32,
-            None => 0,
-        }
+        // Step 2. Return the respective component of the image's
+        // density-corrected natural width and height, in CSS pixels. [CSS]
+        self.density_corrected_natural_width_and_height().1
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-img-complete>
@@ -1898,10 +2025,9 @@ impl VirtualMethods for HTMLImageElement {
             super_type.moving_steps(cx, context);
         }
 
-        // Step 1. If oldParent is a picture element, then, count this as a relevant mutation for movedNode.
-        if let Some(old_parent) = context.old_parent &&
-            old_parent.is::<HTMLPictureElement>()
-        {
+        // Step 1. If isSubtreeRoot is true and oldAncestor is a picture element, then count this as
+        // a relevant mutation for movedNode.
+        if context.is_subtree_root && context.old_ancestor.is::<HTMLPictureElement>() {
             self.update_the_image_data(cx);
         }
     }

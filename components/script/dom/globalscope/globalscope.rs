@@ -23,8 +23,7 @@ use dom_struct::dom_struct;
 use embedder_traits::{
     ConsoleLogLevel, EmbedderMsg, JavaScriptEvaluationError, ScriptToEmbedderChan,
 };
-use fonts::FontContext;
-use indexmap::IndexSet;
+use fonts::{FontContext, WebFontDocumentContext};
 use js::context::{JSContext, NoGC};
 use js::jsapi::{GetNonCCWObjectGlobal, HandleObject, Heap, JSObject};
 use js::jsval::UndefinedValue;
@@ -43,15 +42,17 @@ use net_traits::image_cache::ImageCache;
 use net_traits::policy_container::PolicyContainer;
 use net_traits::request::{
     InsecureRequestsPolicy, Origin as RequestOrigin, Referrer, RequestBuilder, RequestClient,
+    UpgradeInsecureNavigations,
 };
 use net_traits::{CoreResourceMsg, CoreResourceThread, ReferrerPolicy, ResourceThreads};
 use profile_traits::{
     generic_callback as profile_generic_callback, generic_channel as profile_generic_channel,
     mem as profile_mem, time as profile_time,
 };
-use rustc_hash::{FxBuildHasher, FxHashMap};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use script_bindings::callback::{OwnerWindow, RootedCallback, TracedCallback};
 use script_bindings::cell::{DomRefCell, RefMut};
+use script_bindings::domstring::TracedDOMString;
 use script_bindings::interfaces::GlobalScopeHelpers;
 use script_bindings::reflector::DomObject;
 use script_bindings::settings_stack::run_a_script;
@@ -65,7 +66,7 @@ use servo_config::pref;
 use servo_constellation_traits::{
     BlobData, BlobImpl, BroadcastChannelMsg, ConstellationInterest, FileBlob, MessagePortImpl,
     PortMessageTask, ScriptToConstellationChan, ScriptToConstellationMessage,
-    ScriptToConstellationSender,
+    ScriptToConstellationSender, ServiceWorkerState,
 };
 use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
 use storage_traits::StorageThreads;
@@ -101,7 +102,7 @@ use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
 use crate::dom::bindings::settings_stack::{entry_global, incumbent_global};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::bindings::structuredclone;
-use crate::dom::bindings::trace::{CustomTraceable, HashMapTracedValues, RootedTraceableBox};
+use crate::dom::bindings::trace::{CustomTraceable, HashMapTracedValues};
 use crate::dom::bindings::weakref::{DOMTracker, WeakRef};
 use crate::dom::blob::Blob;
 use crate::dom::dedicatedworkerglobalscope::{
@@ -141,7 +142,7 @@ use crate::dom::types::{AbortSignal, MessageEvent};
 use crate::dom::webgpu::gpudevice::GPUDevice;
 #[cfg(feature = "webgpu")]
 use crate::dom::webgpu::identityhub::IdentityHub;
-use crate::dom::window::Window;
+use crate::dom::window::{FontCspHandler, FontNetworkTimingHandler, Window};
 use crate::dom::workerglobalscope::WorkerGlobalScope;
 use crate::dom::workletglobalscope::WorkletGlobalScope;
 use crate::event_loop::script_thread::{ScriptThread, with_script_thread};
@@ -200,7 +201,7 @@ pub(crate) struct GlobalScope {
     worker_map: DomRefCell<HashMapTracedValues<ServiceWorkerId, Dom<ServiceWorker>, FxBuildHasher>>,
 
     /// Timers (milliseconds) used by the Console API.
-    console_timers: DomRefCell<HashMap<DOMString, Instant>>,
+    console_timers: DomRefCell<HashMap<TracedDOMString, Instant>>,
 
     /// For providing instructions to an optional devtools server.
     #[no_trace]
@@ -255,7 +256,7 @@ pub(crate) struct GlobalScope {
 
     /// Dependent AbortSignals that must be kept alive per
     /// <https://dom.spec.whatwg.org/#abort-signal-garbage-collection?
-    abort_signal_dependents: DomRefCell<IndexSet<Dom<AbortSignal>>>,
+    abort_signal_dependents: DomRefCell<FxHashSet<Dom<AbortSignal>>>,
 
     /// Storage for watching rejected promises waiting for some client to
     /// consume their rejection.
@@ -293,16 +294,15 @@ pub(crate) struct GlobalScope {
     gpu_devices: DomRefCell<HashMapTracedValues<WebGPUDevice, WeakRef<GPUDevice>, FxBuildHasher>>,
 
     // https://w3c.github.io/performance-timeline/#supportedentrytypes-attribute
-    #[ignore_malloc_size_of = "mozjs"]
     frozen_supported_performance_entry_types: CachedFrozenArray,
 
     /// The stack of active group labels for the Console APIs.
-    console_group_stack: DomRefCell<Vec<DOMString>>,
+    console_group_stack: DomRefCell<Vec<TracedDOMString>>,
 
     /// The count map for the Console APIs.
     ///
     /// <https://console.spec.whatwg.org/#count>
-    console_count_map: DomRefCell<HashMap<DOMString, usize>>,
+    console_count_map: DomRefCell<HashMap<TracedDOMString, usize>>,
 
     /// Is considered in a secure context
     inherited_secure_context: Option<bool>,
@@ -336,11 +336,35 @@ pub(crate) struct GlobalScope {
     resolved_module_set: DomRefCell<HashSet<ResolvedModule>>,
 
     /// <https://fetch.spec.whatwg.org/#environment-settings-object-fetch-group>
+    fetch_group: DomRefCell<FetchGroup>,
+
+    /// <https://w3c.github.io/webappsec-upgrade-insecure-requests/#upgrade-insecure-navigations-set>
     #[no_trace]
-    fetch_group: RefCell<FetchGroup>,
+    inherited_upgrade_insecure_navigations_set: DomRefCell<HashSet<UpgradeInsecureNavigations>>,
 }
 
 impl GlobalScope {
+    /// Terminate any ongoing fetches, close event source, and clear loaded script modules.
+    pub(crate) fn tear_down(&self) {
+        self.fetch_group_mut().terminate(self);
+        self.close_event_sources();
+        if let Some(window) = self.downcast::<Window>() &&
+            let Some(cookie_store) = window.cookie_store()
+        {
+            cookie_store.clean_up();
+        }
+        self.with_module_map(|module_map| std::mem::take(&mut *module_map.borrow_mut()));
+
+        // Dedicated and shared workers have their own font context (service workers share one),
+        // so free the WebRender font resources it created.
+        if (self.is::<DedicatedWorkerGlobalScope>() || self.is::<SharedWorkerGlobalScope>()) &&
+            let Some(webview_id) = self.webview_id()
+        {
+            self.font_context()
+                .remove_all_webrender_resources(webview_id.into());
+        }
+    }
+
     /// <https://storage.spec.whatwg.org/#obtain-a-storage-key-for-non-storage-purposes>
     pub(crate) fn obtain_storage_key_for_non_storage_purposes(&self) -> ImmutableOrigin {
         // Step 1: Let origin be environment’s origin if environment is an environment settings object; otherwise environment’s creation URL’s origin.
@@ -397,9 +421,10 @@ impl GlobalScope {
         top_level_creation_url: Option<ServoUrl>,
         #[cfg(feature = "webgpu")] gpu_id_hub: Arc<IdentityHub>,
         inherited_secure_context: Option<bool>,
+        inherited_upgrade_insecure_navigations_set: HashSet<UpgradeInsecureNavigations>,
         unminify_js: bool,
     ) -> Self {
-        let fetch_group = RefCell::new(FetchGroup::new(resource_threads.sender()));
+        let resource_threads_sender = resource_threads.sender();
         Self {
             message_port_state: DomRefCell::new(MessagePortState::UnManaged),
             broadcast_channel_state: DomRefCell::new(BroadcastChannelState::UnManaged),
@@ -441,7 +466,10 @@ impl GlobalScope {
             notification_permission_request_callback_map: Default::default(),
             import_map: Default::default(),
             resolved_module_set: Default::default(),
-            fetch_group,
+            fetch_group: DomRefCell::new(FetchGroup::new(resource_threads_sender)),
+            inherited_upgrade_insecure_navigations_set: DomRefCell::new(
+                inherited_upgrade_insecure_navigations_set,
+            ),
         }
     }
 
@@ -471,6 +499,23 @@ impl GlobalScope {
             window.with_timers(f)
         } else {
             unreachable!("Unsupported global type retrieving timers")
+        }
+    }
+
+    /// The context used to load web fonts for this global, for both windows and workers.
+    pub(crate) fn web_font_context(&self, no_gc: &NoGC) -> WebFontDocumentContext {
+        let task_source = self
+            .task_manager()
+            .dom_manipulation_task_source()
+            .to_sendable();
+        WebFontDocumentContext {
+            policy_container: self.policy_container(),
+            request_client: self.request_client(Some(no_gc)),
+            document_url: self.api_base_url(),
+            csp_handler: Box::new(FontCspHandler {
+                task_source: task_source.clone(),
+            }),
+            network_timing_handler: Box::new(FontNetworkTimingHandler { task_source }),
         }
     }
 
@@ -527,6 +572,44 @@ impl GlobalScope {
 
         // Step 3
         new_registration
+    }
+
+    fn send_service_worker_state_update_done(&self, worker_id: ServiceWorkerId) {
+        let res = self.script_to_constellation_chan().send(
+            ScriptToConstellationMessage::ServiceWorkerStateUpdateDone(
+                worker_id,
+                self.pipeline_id(),
+            ),
+        );
+        if res.is_err() {
+            error!("Sending ServiceWorkerStateUpdateDone failed");
+        }
+    }
+
+    /// <https://w3c.github.io/ServiceWorker/#update-state-algorithm>
+    pub(crate) fn update_service_worker_state(
+        &self,
+        cx: &mut js::context::JSContext,
+        state: ServiceWorkerState,
+        worker_id: ServiceWorkerId,
+    ) {
+        // Step 4.1: Let objectMap be settingsObject’s service worker object map.
+        let object_map = self.worker_map.borrow();
+
+        // Step 4.3: Let workerObj be objectMap[worker].
+        let Some(worker) = object_map.get(&worker_id) else {
+            // Step 4.2: If objectMap[worker] does not exist, then abort these steps.
+            self.send_service_worker_state_update_done(worker_id);
+            return;
+        };
+
+        // Step 4.4: Set workerObj’s state to state.
+        worker.set_state(state);
+
+        // Step 4.5: Fire an event named statechange at workerObj.
+        worker.upcast().fire_event(cx, atom!("statechange"));
+
+        self.send_service_worker_state_update_done(worker_id);
     }
 
     /// <https://w3c.github.io/ServiceWorker/#get-the-service-worker-object>
@@ -843,19 +926,15 @@ impl GlobalScope {
     /// <https://html.spec.whatwg.org/multipage/#dom-messageport-close>
     pub(crate) fn close_message_port(&self, port_id: &MessagePortId) {
         if let MessagePortState::Managed(_id, message_ports) =
-            &mut *self.message_port_state.borrow_mut()
+            &mut *self.message_port_state.borrow_mut() &&
+            let Some(managed_port) = message_ports.get_mut(port_id)
         {
-            match message_ports.get_mut(port_id) {
-                None => panic!("close_message_port called on an unknown port."),
-                Some(managed_port) => {
-                    if let Some(port_impl) = managed_port.port_impl.as_mut() {
-                        port_impl.close();
-                        managed_port.explicitly_closed = true;
-                    } else {
-                        panic!("managed-port has no port-impl.");
-                    }
-                },
-            };
+            if let Some(port_impl) = managed_port.port_impl.as_mut() {
+                port_impl.close();
+                managed_port.explicitly_closed = true;
+            } else {
+                panic!("managed-port has no port-impl.");
+            }
         } else {
             warn!("close_message_port called on a global not managing any ports.")
         }
@@ -1337,16 +1416,18 @@ impl GlobalScope {
         }
 
         if let BroadcastChannelState::Managed(router_id, channels) = &mut *current_state {
-            let entry = channels.entry(dom_channel.Name()).or_insert_with(|| {
-                let _ = self.script_to_constellation_chan().send(
-                    ScriptToConstellationMessage::NewBroadcastChannelNameInRouter(
-                        *router_id,
-                        String::from(dom_channel.Name()),
-                        self.origin().immutable().clone(),
-                    ),
-                );
-                VecDeque::new()
-            });
+            let entry = channels
+                .entry(dom_channel.Name().traced())
+                .or_insert_with(|| {
+                    let _ = self.script_to_constellation_chan().send(
+                        ScriptToConstellationMessage::NewBroadcastChannelNameInRouter(
+                            *router_id,
+                            String::from(dom_channel.Name()),
+                            self.origin().immutable().clone(),
+                        ),
+                    );
+                    VecDeque::new()
+                });
             entry.push_back(Dom::from_ref(dom_channel));
         } else {
             panic!("track_broadcast_channel should have first switched the state to managed.");
@@ -2066,7 +2147,7 @@ impl GlobalScope {
         if timers.len() >= 10000 {
             return Err(());
         }
-        match timers.entry(label) {
+        match timers.entry(label.traced()) {
             Entry::Vacant(entry) => {
                 entry.insert(Instant::now());
                 Ok(())
@@ -2103,6 +2184,18 @@ impl GlobalScope {
     #[cfg(feature = "devtools")]
     pub(crate) fn devtools_chan(&self) -> Option<&GenericCallback<ScriptToDevtoolsControlMsg>> {
         self.devtools_chan.as_ref()
+    }
+
+    /// The debugger global that has this global as a debuggee, if any.
+    #[cfg(feature = "devtools")]
+    pub(crate) fn debugger_global(
+        &self,
+        cx: &mut JSContext,
+    ) -> Option<DomRoot<DebuggerGlobalScope>> {
+        if self.is::<Window>() {
+            return with_script_thread(|script_thread| script_thread.debugger_global());
+        }
+        self.downcast::<WorkerGlobalScope>()?.debugger_global(cx)
     }
 
     /// Get a sender to the memory profiler thread.
@@ -2280,7 +2373,9 @@ impl GlobalScope {
             origin: RequestOrigin::Origin(self.origin().immutable().clone()),
             is_nested_browsing_context: false,
             insecure_requests_policy: self.insecure_requests_policy(),
+            upgrade_insecure_navigations_set: self.upgrade_insecure_navigations_set().clone(),
             has_trustworthy_ancestor_origin: false,
+            network_partition_key: None,
         }
     }
 
@@ -2408,6 +2503,20 @@ impl GlobalScope {
         }
         debug!("unsupported global, defaulting insecure requests policy to DoNotUpgrade");
         InsecureRequestsPolicy::DoNotUpgrade
+    }
+
+    /// <https://w3c.github.io/webappsec-upgrade-insecure-requests/#upgrade-insecure-navigations-set>
+    pub(crate) fn upgrade_insecure_navigations_set(
+        &self,
+    ) -> Ref<'_, HashSet<UpgradeInsecureNavigations>> {
+        self.inherited_upgrade_insecure_navigations_set.borrow()
+    }
+
+    /// <https://w3c.github.io/webappsec-upgrade-insecure-requests/#upgrade-insecure-navigations-set>
+    pub(crate) fn upgrade_insecure_navigations_set_mut(
+        &self,
+    ) -> RefMut<'_, HashSet<UpgradeInsecureNavigations>> {
+        self.inherited_upgrade_insecure_navigations_set.borrow_mut()
     }
 
     /// Whether this document has ancestor navigables that are trustworthy
@@ -2879,12 +2988,12 @@ impl GlobalScope {
     }
 
     /// <https://www.w3.org/TR/CSP/#get-csp-of-object>
-    pub(crate) fn get_csp_list(&self) -> Option<CspList> {
+    pub(crate) fn call_on_csp_list<T, F: FnOnce(&Option<CspList>) -> T>(&self, f: F) -> T {
         if self.is::<Window>() || self.is::<WorkerGlobalScope>() {
-            return self.policy_container().csp_list.clone();
+            return f(&self.policy_container().as_ref().csp_list);
         }
         // TODO: Worklet global scopes.
-        None
+        f(&None)
     }
 
     pub(crate) fn status_code(&self) -> Option<u16> {
@@ -2892,6 +3001,13 @@ impl GlobalScope {
             return window.Document().status_code();
         }
         None
+    }
+
+    pub(crate) fn online(&self) -> bool {
+        if let Some(worker_global_scope) = self.downcast::<WorkerGlobalScope>() {
+            return worker_global_scope.online();
+        }
+        ScriptThread::online()
     }
 
     #[cfg(feature = "webgpu")]
@@ -2964,7 +3080,7 @@ impl GlobalScope {
     }
 
     pub(crate) fn push_console_group(&self, group: DOMString) {
-        self.console_group_stack.borrow_mut().push(group);
+        self.console_group_stack.borrow_mut().push(group.traced());
     }
 
     pub(crate) fn pop_console_group(&self) {
@@ -2975,7 +3091,7 @@ impl GlobalScope {
         *self
             .console_count_map
             .borrow_mut()
-            .entry(label.clone())
+            .entry(label.clone().traced())
             .and_modify(|e| *e += 1)
             .or_insert(1)
     }
@@ -3001,7 +3117,7 @@ impl GlobalScope {
             options
                 .transfer
                 .iter()
-                .map(|js: &RootedTraceableBox<Heap<*mut JSObject>>| js.get())
+                .map(|js| js.get())
                 .collect::<Vec<_>>());
 
         let data = structuredclone::write(cx, value, Some(guard))?;
@@ -3019,7 +3135,22 @@ impl GlobalScope {
     ) {
         self.fetch_group_mut().fetch(
             request_builder,
-            NetworkListener::new(context, task_source, self),
+            NetworkListener::new(context, task_source),
+            None, /* state */
+        );
+    }
+
+    pub(crate) fn fetch_favicon<Listener: FetchResponseListener>(
+        &self,
+        request_builder: RequestBuilder,
+        context: Listener,
+        task_source: SendableTaskSource,
+    ) {
+        self.fetch_group_mut().fetch_with_options(
+            request_builder,
+            NetworkListener::new(context, task_source),
+            None, /* state */
+            false,
         );
     }
 
@@ -3174,6 +3305,14 @@ impl GlobalScope {
 
         // Step 5. Return timerKey.
         timer_key
+    }
+
+    pub(crate) fn set_network_online_state_on_dedicated_workers(&self, online: bool) {
+        for worker in &*self.list_auto_close_worker.borrow() {
+            _ = worker
+                .control_sender
+                .send(DedicatedWorkerControlMsg::SetNetworkOnlineState(online));
+        }
     }
 }
 

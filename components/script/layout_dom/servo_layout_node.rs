@@ -10,7 +10,7 @@ use std::fmt;
 use atomic_refcell::AtomicRef;
 use layout_api::{
     GenericLayoutData, HTMLCanvasData, HTMLMediaData, LayoutDataTrait, LayoutElement, LayoutNode,
-    LayoutNodeType, PseudoElementChain, SVGElementData, TrustedNodeAddress,
+    LayoutNodeType, PseudoElementChain, SVGElementData, TextAreaSize, TrustedNodeAddress,
 };
 use net_traits::image_cache::Image;
 use pixels::ImageMetadata;
@@ -140,6 +140,17 @@ impl<'dom> LayoutNode<'dom> for ServoLayoutNode<'dom> {
             .map(|parent_element| parent_element.upcast().into())
     }
 
+    unsafe fn dangerous_flat_tree_parent_considering_pseudos(self) -> Option<Self> {
+        if let Some(pseudo_element_chain) = self.pseudo_element_chain.without_innermost() {
+            Some(ServoLayoutNode {
+                pseudo_element_chain,
+                node: self.node,
+            })
+        } else {
+            unsafe { self.dangerous_flat_tree_parent() }
+        }
+    }
+
     fn is_connected(&self) -> bool {
         unsafe { self.node.get_flag(NodeFlags::IS_CONNECTED) }
     }
@@ -176,12 +187,7 @@ impl<'dom> LayoutNode<'dom> for ServoLayoutNode<'dom> {
     }
 
     fn parent_style(&self, context: &SharedStyleContext) -> Arc<ComputedValues> {
-        if let Some(chain) = self.pseudo_element_chain.without_innermost() {
-            let mut parent = *self;
-            parent.pseudo_element_chain = chain;
-            return parent.style(context);
-        }
-        unsafe { self.dangerous_flat_tree_parent() }
+        unsafe { self.dangerous_flat_tree_parent_considering_pseudos() }
             .unwrap()
             .style(context)
     }
@@ -321,6 +327,16 @@ impl<'dom> LayoutNode<'dom> for ServoLayoutNode<'dom> {
         self.node
             .downcast::<Element>()
             .and_then(|element| element.get_rowspan())
+    }
+
+    fn textarea_size(&self) -> Option<TextAreaSize> {
+        if self.pseudo_element_chain().is_empty() {
+            self.node
+                .downcast::<Element>()
+                .and_then(|element| element.get_textarea_size())
+        } else {
+            None
+        }
     }
 
     fn set_uses_content_attribute_with_attr(&self, uses_content_attribute_with_attr: bool) {

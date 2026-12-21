@@ -84,6 +84,10 @@ pub trait RenderingContext {
     fn refresh_driver(&self) -> Option<Rc<dyn RefreshDriver>> {
         None
     }
+    /// The associated adapter to use for WebGL. Default to `None`.
+    fn adapter(&self) -> Option<Adapter> {
+        None
+    }
 }
 
 /// A rendering context that uses the Surfman library to create and manage
@@ -278,6 +282,10 @@ impl SurfmanRenderingContext {
     fn refresh_driver(&self) -> Option<Rc<dyn RefreshDriver>> {
         self.refresh_driver.clone()
     }
+
+    fn adapter(&self) -> Option<Adapter> {
+        Some(self.device.borrow().adapter())
+    }
 }
 
 /// A software rendering context that uses a software OpenGL implementation to render
@@ -293,6 +301,20 @@ pub struct SoftwareRenderingContext {
 
 impl SoftwareRenderingContext {
     pub fn new(size: PhysicalSize<u32>) -> Result<Self, Error> {
+        Self::new_with_optional_refresh_driver(size, None)
+    }
+
+    pub fn new_with_refresh_driver(
+        size: PhysicalSize<u32>,
+        refresh_driver: Rc<dyn RefreshDriver>,
+    ) -> Result<Self, Error> {
+        Self::new_with_optional_refresh_driver(size, Some(refresh_driver))
+    }
+
+    fn new_with_optional_refresh_driver(
+        size: PhysicalSize<u32>,
+        refresh_driver: Option<Rc<dyn RefreshDriver>>,
+    ) -> Result<Self, Error> {
         if size.width == 0 || size.height == 0 {
             log::error!(
                 "Unable to create SoftwareRenderingContext with size under 1x1 ({size:?} provided)"
@@ -302,7 +324,8 @@ impl SoftwareRenderingContext {
 
         let connection = Connection::new()?;
         let adapter = connection.create_software_adapter()?;
-        let surfman_rendering_info = SurfmanRenderingContext::new(&connection, &adapter, None)?;
+        let surfman_rendering_info =
+            SurfmanRenderingContext::new(&connection, &adapter, refresh_driver)?;
 
         let surfman_size = Size2D::new(size.width as i32, size.height as i32);
         let surface =
@@ -392,6 +415,14 @@ impl RenderingContext for SoftwareRenderingContext {
 
     fn connection(&self) -> Option<Connection> {
         self.surfman_rendering_info.connection()
+    }
+
+    fn refresh_driver(&self) -> Option<Rc<dyn RefreshDriver>> {
+        self.surfman_rendering_info.refresh_driver()
+    }
+
+    fn adapter(&self) -> Option<Adapter> {
+        self.surfman_rendering_info.adapter()
     }
 }
 
@@ -584,6 +615,10 @@ impl RenderingContext for WindowRenderingContext {
     fn refresh_driver(&self) -> Option<Rc<dyn RefreshDriver>> {
         self.surfman_context.refresh_driver()
     }
+
+    fn adapter(&self) -> Option<Adapter> {
+        self.surfman_context.adapter()
+    }
 }
 
 struct Framebuffer {
@@ -711,13 +746,11 @@ impl Framebuffer {
 
         // flip image vertically (texture is upside down)
         let source_rectangle = source_rectangle.to_usize();
-        let orig_pixels = pixels.clone();
         let stride = source_rectangle.width() * 4;
-        for y in 0..source_rectangle.height() {
-            let dst_start = y * stride;
-            let src_start = (source_rectangle.height() - y - 1) * stride;
-            let src_slice = &orig_pixels[src_start..src_start + stride];
-            pixels[dst_start..dst_start + stride].clone_from_slice(&src_slice[..stride]);
+        let height = source_rectangle.height();
+        for y in 0..height / 2 {
+            let (top, bottom) = pixels.split_at_mut((height - y - 1) * stride);
+            top[y * stride..(y + 1) * stride].swap_with_slice(&mut bottom[..stride]);
         }
 
         RgbaImage::from_raw(
@@ -899,6 +932,10 @@ impl RenderingContext for OffscreenRenderingContext {
 
     fn refresh_driver(&self) -> Option<Rc<dyn RefreshDriver>> {
         self.parent_context().refresh_driver()
+    }
+
+    fn adapter(&self) -> Option<Adapter> {
+        self.parent_context.adapter()
     }
 }
 

@@ -23,7 +23,9 @@ declare_tool_lint! {
 pub fn register(lint_store: &mut LintStore) {
     let symbols = Symbols::new();
     lint_store.register_lints(&[UNROOTED_MUST_ROOT]);
-    lint_store.register_late_pass(move |_| Box::new(UnrootedPass::new(symbols.clone())));
+    lint_store.register_late_lint_pass(Box::new(move |_| {
+        Box::new(UnrootedPass::new(symbols.clone()))
+    }));
 }
 
 /// Lint for ensuring safe usage of unrooted pointers
@@ -78,13 +80,16 @@ fn associated_type_has_attr<'tcx>(
                     .next()
                     .is_some();
             },
-            ty::Alias(AliasTy {
-                kind:
-                    ty::AliasTyKind::Projection { def_id } |
-                    ty::AliasTyKind::Inherent { def_id } |
-                    ty::AliasTyKind::Free { def_id },
-                ..
-            }) => {
+            ty::Alias(
+                _,
+                AliasTy {
+                    kind:
+                        ty::AliasTyKind::Projection { def_id } |
+                        ty::AliasTyKind::Inherent { def_id } |
+                        ty::AliasTyKind::Free { def_id },
+                    ..
+                },
+            ) => {
                 return cx
                     .tcx
                     .get_attrs_by_path(*def_id, &[sym.crown, sym.unrooted_must_root_lint, attr])
@@ -104,6 +109,41 @@ fn is_unrooted_ty<'tcx>(
     ty: ty::Ty<'tcx>,
     in_new_function: bool,
 ) -> bool {
+    let ptr_like_paths: &[&[Symbol]] = &[
+        &[sym.alloc, sym.rc, sym.Weak],
+        &[sym::core, sym.cell, sym.Ref],
+        &[sym::core, sym.cell, sym.RefMut],
+        &[sym.atomic_refcell, sym.AtomicRef],
+        &[sym.atomic_refcell, sym.AtomicRefMut],
+        &[sym::core, sym::slice, sym::iter, sym.Iter],
+        &[sym::core, sym::slice, sym::iter, sym.IterMut],
+        &[sym::std, sym.collections, sym.hash, sym.map, sym.Entry],
+        &[
+            sym::std,
+            sym.collections,
+            sym.hash,
+            sym.map,
+            sym.OccupiedEntry,
+        ],
+        &[
+            sym::std,
+            sym.collections,
+            sym.hash,
+            sym.map,
+            sym.VacantEntry,
+        ],
+        &[sym::std, sym.collections, sym.hash, sym.map, sym.Iter],
+        &[sym::std, sym.collections, sym.hash, sym.map, sym.Values],
+        &[sym::std, sym.collections, sym.hash, sym.set, sym.Iter],
+        &[
+            sym::alloc,
+            sym.collections,
+            sym.vec_deque,
+            sym.iter,
+            sym.Iter,
+        ],
+    ];
+
     let mut ret = false;
     let mut walker = ty.walk();
     while let Some(generic_arg) = walker.next() {
@@ -132,76 +172,21 @@ fn is_unrooted_ty<'tcx>(
                     let inner = substs.type_at(0);
                     match inner.kind() {
                         ty::Adt(did, _) => !has_attr(did.did(), sym.allow_unrooted_in_rc),
-                        ty::Alias(AliasTy {
-                            kind:
-                                ty::AliasTyKind::Projection { def_id } |
-                                ty::AliasTyKind::Inherent { def_id } |
-                                ty::AliasTyKind::Free { def_id },
-                            ..
-                        }) => !has_attr(*def_id, sym.allow_unrooted_in_rc),
+                        ty::Alias(
+                            _,
+                            AliasTy {
+                                kind:
+                                    ty::AliasTyKind::Projection { def_id } |
+                                    ty::AliasTyKind::Inherent { def_id } |
+                                    ty::AliasTyKind::Free { def_id },
+                                ..
+                            },
+                        ) => !has_attr(*def_id, sym.allow_unrooted_in_rc),
                         _ => true,
                     }
-                } else if match_def_path(cx, did.did(), &[sym::core, sym.cell, sym.Ref]) ||
-                    match_def_path(cx, did.did(), &[sym::core, sym.cell, sym.RefMut]) ||
-                    match_def_path(cx, did.did(), &[sym::core, sym::slice, sym::iter, sym.Iter]) ||
-                    match_def_path(
-                        cx,
-                        did.did(),
-                        &[sym::core, sym::slice, sym::iter, sym.IterMut],
-                    ) ||
-                    match_def_path(
-                        cx,
-                        did.did(),
-                        &[sym::std, sym.collections, sym.hash, sym.map, sym.Entry],
-                    ) ||
-                    match_def_path(
-                        cx,
-                        did.did(),
-                        &[
-                            sym::std,
-                            sym.collections,
-                            sym.hash,
-                            sym.map,
-                            sym.OccupiedEntry,
-                        ],
-                    ) ||
-                    match_def_path(
-                        cx,
-                        did.did(),
-                        &[
-                            sym::std,
-                            sym.collections,
-                            sym.hash,
-                            sym.map,
-                            sym.VacantEntry,
-                        ],
-                    ) ||
-                    match_def_path(
-                        cx,
-                        did.did(),
-                        &[sym::std, sym.collections, sym.hash, sym.map, sym.Iter],
-                    ) ||
-                    match_def_path(
-                        cx,
-                        did.did(),
-                        &[sym::std, sym.collections, sym.hash, sym.map, sym.Values],
-                    ) ||
-                    match_def_path(
-                        cx,
-                        did.did(),
-                        &[sym::std, sym.collections, sym.hash, sym.set, sym.Iter],
-                    ) ||
-                    match_def_path(
-                        cx,
-                        did.did(),
-                        &[
-                            sym::alloc,
-                            sym.collections,
-                            sym.vec_deque,
-                            sym.iter,
-                            sym.Iter,
-                        ],
-                    )
+                } else if ptr_like_paths
+                    .iter()
+                    .any(|path| match_def_path(cx, did.did(), path))
                 {
                     // Structures which are semantically similar to an &ptr.
                     false
@@ -216,7 +201,8 @@ fn is_unrooted_ty<'tcx>(
             ty::RawPtr(..) => false, // don't recurse down *ptrs
             ty::FnDef(..) | ty::FnPtr(..) => false,
             ty::Alias(
-                aliast_ty @ AliasTy {
+                _,
+                alias_ty @ AliasTy {
                     kind:
                         ty::AliasTyKind::Projection { def_id } |
                         ty::AliasTyKind::Inherent { def_id } |
@@ -233,7 +219,7 @@ fn is_unrooted_ty<'tcx>(
                     // If this is a projection (i.e. Self::FOO), recursing will
                     // make us consider Self, which is overly conservative for
                     // this analysys.
-                    !matches!(aliast_ty.kind, ty::AliasTyKind::Projection { .. })
+                    !matches!(alias_ty.kind, ty::AliasTyKind::Projection { .. })
                 }
             },
             _ => true,
@@ -571,9 +557,13 @@ symbols! {
     alloc
     rc
     Rc
+    Weak
     cell
     Ref
     RefMut
+    atomic_refcell
+    AtomicRef
+    AtomicRefMut
     Iter
     IterMut
     Values

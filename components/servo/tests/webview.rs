@@ -15,13 +15,14 @@ use dpi::PhysicalSize;
 use embedder_traits::{RefreshDriver, UrlRequest};
 use euclid::default::Size2D as UntypedSize2D;
 use euclid::{Point2D, Size2D};
-use http::{HeaderMap, HeaderName, HeaderValue};
+use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use http_body_util::combinators::BoxBody;
 use hyper::body::{Bytes, Incoming};
 use hyper::{Request as HyperRequest, Response as HyperResponse};
 use image::RgbaImage;
 use itertools::Itertools;
 use net::test_util::{make_body, make_server, replace_host_table};
+use servo::JSValue::Boolean;
 use servo::profile_traits::mem::MemoryReportResult;
 use servo::{
     CreateNewWebViewRequest, Cursor, EmbedderControl, InputEvent, InputMethodType, JSValue,
@@ -564,39 +565,6 @@ fn test_webview_resize_interactivity() {
 }
 
 #[test]
-fn test_control_show_and_hide() {
-    let servo_test = ServoTest::new();
-    let delegate = Rc::new(WebViewDelegateImpl::default());
-    let webview = WebViewBuilder::new(servo_test.servo(), servo_test.rendering_context.clone())
-        .delegate(delegate.clone())
-        .url(
-            Url::parse(
-                "data:text/html,\
-                    <!DOCTYPE html>\
-                        <select id=select style=\"width: 500px; height: 500px\">\
-                            <option>one</option>\
-                        </select>
-                        <script>\
-                            select.addEventListener('click', () => {\
-                                setTimeout(() => select.parentNode.removeChild(select), 100);\
-                            });\
-                        </script>",
-            )
-            .unwrap(),
-        )
-        .build();
-
-    show_webview_and_wait_for_rendering_to_be_ready(&servo_test, &webview, &delegate);
-    click_at_point(&webview, Point2D::new(50., 50.), MouseButton::Primary);
-
-    // The form control should be shown and then immediately hidden.
-    let captured_delegate = delegate.clone();
-    servo_test.spin(move || captured_delegate.number_of_controls_shown.get() != 1);
-    let captured_delegate = delegate.clone();
-    servo_test.spin(move || captured_delegate.number_of_controls_hidden.get() != 1);
-}
-
-#[test]
 fn test_page_zoom() {
     let servo_test = ServoTest::new();
     let delegate = Rc::new(WebViewDelegateImpl::default());
@@ -889,6 +857,9 @@ fn test_webview_load_with_headers() {
     let handler =
         move |req: HyperRequest<Incoming>,
               response: &mut HyperResponse<BoxBody<Bytes, hyper::Error>>| {
+            if req.uri().path() == "/favicon.ico" {
+                return;
+            }
             if request_count_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 2 {
                 let headers = req.headers();
                 assert_eq!(
@@ -996,9 +967,9 @@ fn test_preferences_change() {
     show_webview_and_wait_for_rendering_to_be_ready(&servo_test, &webview, &delegate);
 
     assert_eq!(
-        // The backdrop-filter style is feature flagged by the layout.unimplemented feature,
-        // so when layout.unimplemented feature is disabled, the backdrop-filter style specified
-        // in the stylesheet won't parse and the computed value undefined
+        // The backdrop-filter style is feature flagged by the layout_css_backdrop_filter_enabled
+        // preference, so when it is disabled, the backdrop-filter style specified in the
+        // stylesheet won't parse and the computed value undefined
         Ok(JSValue::Array(vec![
             JSValue::String(String::new()),
             JSValue::String(String::new())
@@ -1015,13 +986,13 @@ fn test_preferences_change() {
 
     servo_test
         .servo()
-        .set_preference("layout_unimplemented", PrefValue::Bool(true));
+        .set_preference("layout_css_backdrop_filter_enabled", PrefValue::Bool(true));
 
     webview.reload();
 
     assert_eq!(
-        // When layout.unimplemented feature is enabled, the backdrop-filter style specified in
-        // the stylesheet will parse and the computed value will be that value
+        // When layout_css_backdrop_filter_enabled is enabled, the backdrop-filter style specified
+        // in the stylesheet will parse and the computed value will be that value
         Ok(JSValue::Array(vec![
             JSValue::String("sepia(1)".to_string()),
             JSValue::String("opacity(0.5)".to_string())
@@ -1200,4 +1171,166 @@ fn test_hide_animating_webview() {
 
     webview.hide();
     servo_test.spin(|| webview.animating());
+}
+
+#[test]
+fn test_about_memory_page_loads() {
+    let servo_test = ServoTest::new();
+    let delegate = Rc::new(WebViewDelegateImpl::default());
+    // Create a test page containing a custom MARKER
+    let test_page = Url::parse(
+        "data:text/html,\
+        <body>\
+        <h1>MARKER</h1>\
+        <script>\
+        let title = document.createElement('title');\
+        title.textContent = 'Success';\
+        document.body.appendChild(title);\
+        </script>",
+    )
+    .expect("Data URL failed to build");
+
+    let webview = WebViewBuilder::new(servo_test.servo(), servo_test.rendering_context.clone())
+        .delegate(delegate.clone())
+        .url(test_page.clone())
+        .build();
+
+    // Wait for the page to load
+    servo_test.spin(|| webview.load_status() != LoadStatus::Complete);
+
+    let about_memory_page = Url::parse("about:memory").expect("about:memory URL failed to build");
+    let about_memory_webview =
+        WebViewBuilder::new(servo_test.servo(), servo_test.rendering_context.clone())
+            .delegate(delegate.clone())
+            .url(about_memory_page.clone())
+            .build();
+
+    // Wait for about:memory to load
+    servo_test.spin(|| about_memory_webview.load_status() != LoadStatus::Complete);
+
+    // Click the "Measure" button
+    assert!(
+        evaluate_javascript(
+            &servo_test,
+            about_memory_webview.clone(),
+            "document.querySelector('#startButton').click();"
+        )
+        .is_ok()
+    );
+
+    // Spin until you find a report entry that contains the custom MARKER. Each report's heading
+    // contains the document's URL. Since we placed the MARKER in a data: URL, it will be embedded
+    // in the report's heading.
+    servo_test.spin(|| {
+        match evaluate_javascript(
+            &servo_test,
+            about_memory_webview.clone(),
+            r#"Array.from(document.querySelectorAll('#reports .process h4')).some(heading => heading.textContent.includes('MARKER'))"#
+        )
+        .expect("failed to evaluate javascript")
+        {
+            Boolean(true) => false,
+            Boolean(false) => true,
+            value => panic!("unexpected JSValue: {value:?}"),
+        }
+    });
+}
+
+#[test]
+fn test_favicon_cleared_and_restored_on_history_traversal() {
+    let servo_test = ServoTest::new();
+    static PAGE_WITHOUT_FAVICON: &'static [u8] = b"<!DOCTYPE html>\nPage without favicon";
+    static PAGE_WITH_FAVICON: &'static [u8] = b"<!DOCTYPE html>\
+        <!-- This is a 2x2 red square image -->
+        <link rel=\"icon\" href=\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEklEQVQIW2P8z8AARAwMjDAGACwBA/+8RVWvAAAAAElFTkSuQmCC\">
+        Page with favicon";
+    let handler =
+        move |request: HyperRequest<Incoming>,
+              response: &mut HyperResponse<BoxBody<Bytes, hyper::Error>>| {
+            let body = match request.uri().path() {
+                "/with-icon" => PAGE_WITH_FAVICON,
+                "/without-icon" => PAGE_WITHOUT_FAVICON,
+                "/favicon.ico" => {
+                    *response.status_mut() = StatusCode::NOT_FOUND;
+                    return;
+                },
+                _ => unreachable!("Asked for unknown URL"),
+            };
+            *response.body_mut() = make_body(body.to_vec());
+        };
+    let (server, url) = make_server(handler);
+
+    let with_icon_url = url.join("/with-icon").unwrap().into_url();
+    let without_icon_url = url.join("/without-icon").unwrap().into_url();
+
+    let delegate = Rc::new(WebViewDelegateImpl::default());
+    let webview = WebViewBuilder::new(servo_test.servo(), servo_test.rendering_context.clone())
+        .delegate(delegate.clone())
+        .url(with_icon_url.clone())
+        .build();
+    servo_test
+        .spin(|| webview.favicon().is_none() || webview.url().as_ref() != Some(&with_icon_url));
+
+    // Loading the page without a favicon should clear it.
+    webview.load(without_icon_url.clone());
+    servo_test
+        .spin(|| webview.favicon().is_some() || webview.url().as_ref() != Some(&without_icon_url));
+
+    // Traversing history to the previous page should load the icon again.
+    webview.go_back(1);
+    servo_test
+        .spin(|| webview.favicon().is_none() || webview.url().as_ref() != Some(&with_icon_url));
+
+    // Traversing history to the next page should clear the icon again.
+    webview.go_forward(1);
+    servo_test
+        .spin(|| webview.favicon().is_some() || webview.url().as_ref() != Some(&without_icon_url));
+
+    let _ = server.close();
+}
+
+#[test]
+fn test_favicon_fallback_to_favicon_ico() {
+    let servo_test = ServoTest::new();
+    static PAGE_WITHOUT_FAVICON: &'static [u8] = b"<!DOCTYPE html>\nPage without favicon";
+    static RED_SQUARE_PNG: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x08, 0x06, 0x00, 0x00, 0x00, 0x72,
+        0xb6, 0x0d, 0x24, 0x00, 0x00, 0x00, 0x12, 0x49, 0x44, 0x41, 0x54, 0x08, 0x5b, 0x63, 0xfc,
+        0xcf, 0xc0, 0x00, 0x44, 0x0c, 0x0c, 0x8c, 0x30, 0x06, 0x00, 0x2c, 0x01, 0x03, 0xff, 0xbc,
+        0x45, 0x55, 0xaf, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+    let handler =
+        move |request: HyperRequest<Incoming>,
+              response: &mut HyperResponse<BoxBody<Bytes, hyper::Error>>| {
+            let body = match request.uri().path() {
+                "/without-icon" => PAGE_WITHOUT_FAVICON,
+                "/favicon.ico" => {
+                    *response.status_mut() = StatusCode::OK;
+                    response.headers_mut().insert(
+                        hyper::header::CONTENT_TYPE,
+                        HeaderValue::from_static("image/png"),
+                    );
+                    RED_SQUARE_PNG
+                },
+                _ => unreachable!("Asked for unknown URL"),
+            };
+            *response.body_mut() = make_body(body.to_vec());
+        };
+    let (server, url) = make_server(handler);
+
+    let without_icon_url = url.join("/without-icon").unwrap().into_url();
+
+    let delegate = Rc::new(WebViewDelegateImpl::default());
+    let webview = WebViewBuilder::new(servo_test.servo(), servo_test.rendering_context.clone())
+        .delegate(delegate.clone())
+        .url(without_icon_url.clone())
+        .build();
+
+    // The page has no <link rel="icon">, but /favicon.ico should be fetched as a fallback.
+    servo_test
+        .spin(|| webview.favicon().is_none() || webview.url().as_ref() != Some(&without_icon_url));
+    assert!(webview.favicon().is_some());
+
+    let _ = server.close();
 }

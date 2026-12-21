@@ -7,6 +7,7 @@ use std::cell::RefCell;
 use cssparser::Parser;
 use dom_struct::dom_struct;
 use js::context::{JSContext, NoGC};
+use script_bindings::domstring::TracedDOMString;
 use script_bindings::reflector::reflect_dom_object;
 use servo_arc::Arc;
 use style::shared_lock::{Locked, SharedRwLockReadGuard, ToCssWithGuard};
@@ -170,17 +171,28 @@ impl CSSKeyframesRuleMethods<crate::DomTypeHolder> for CSSKeyframesRule {
             .and_then(DomRoot::downcast)
     }
 
+    /// <https://drafts.csswg.org/css-animations/#dom-csskeyframesrule-length>
+    fn Length(&self) -> u32 {
+        let guard = self.css_rule.shared_lock().read();
+        self.keyframes_rule
+            .borrow()
+            .read_with(&guard)
+            .keyframes
+            .len() as u32
+    }
+
     /// <https://drafts.csswg.org/css-animations/#dom-csskeyframesrule-name>
     fn Name(&self) -> DOMString {
         let guard = self.css_rule.shared_lock().read();
-        DOMString::from(
-            &**self
-                .keyframes_rule
+        TracedDOMString::from(
+            self.keyframes_rule
                 .borrow()
                 .read_with(&guard)
                 .name
-                .as_atom(),
+                .as_atom()
+                .clone(),
         )
+        .root()
     }
 
     /// <https://drafts.csswg.org/css-animations/#dom-csskeyframesrule-name>

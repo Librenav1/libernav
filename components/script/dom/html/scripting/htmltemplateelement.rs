@@ -2,6 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::rc::Rc;
+
 use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix};
 use js::context::JSContext;
@@ -46,9 +48,9 @@ impl HTMLTemplateElement {
         document: &Document,
         proto: Option<HandleObject>,
     ) -> DomRoot<HTMLTemplateElement> {
-        let n = Node::reflect_node_with_proto(
+        let n = Node::reflect_weak_referenceable_node_with_proto(
             cx,
-            Box::new(HTMLTemplateElement::new_inherited(
+            Rc::new(HTMLTemplateElement::new_inherited(
                 local_name, prefix, document,
             )),
             document,
@@ -64,9 +66,8 @@ impl HTMLTemplateElement {
     }
 }
 
-#[expect(unused_doc_comments)]
 impl HTMLTemplateElementMethods<crate::DomTypeHolder> for HTMLTemplateElement {
-    /// <https://html.spec.whatwg.org/multipage/#dom-template-shadowrootmode>
+    // https://html.spec.whatwg.org/multipage/#dom-template-shadowrootmode
     make_enumerated_getter!(
         ShadowRootMode,
         "shadowrootmode",
@@ -75,16 +76,16 @@ impl HTMLTemplateElementMethods<crate::DomTypeHolder> for HTMLTemplateElement {
         invalid => ""
     );
 
-    /// <https://html.spec.whatwg.org/multipage/#dom-template-shadowrootmode>
+    // https://html.spec.whatwg.org/multipage/#dom-template-shadowrootmode
     make_atomic_setter!(SetShadowRootMode, "shadowrootmode");
 
-    /// <https://html.spec.whatwg.org/multipage/#dom-template-shadowrootdelegatesfocus>
+    // https://html.spec.whatwg.org/multipage/#dom-template-shadowrootdelegatesfocus
     make_bool_getter!(ShadowRootDelegatesFocus, "shadowrootdelegatesfocus");
 
-    /// <https://html.spec.whatwg.org/multipage/#dom-template-shadowrootdelegatesfocus>
+    // https://html.spec.whatwg.org/multipage/#dom-template-shadowrootdelegatesfocus
     make_bool_setter!(SetShadowRootDelegatesFocus, "shadowrootdelegatesfocus");
 
-    /// <https://html.spec.whatwg.org/multipage/#attr-template-shadowrootslotassignment>
+    // https://html.spec.whatwg.org/multipage/#attr-template-shadowrootslotassignment
     make_enumerated_getter!(
         ShadowRootSlotAssignment,
         "shadowrootslotassignment",
@@ -93,19 +94,19 @@ impl HTMLTemplateElementMethods<crate::DomTypeHolder> for HTMLTemplateElement {
         invalid => "named"
     );
 
-    /// <https://html.spec.whatwg.org/multipage/#attr-template-shadowrootslotassignment>
+    // https://html.spec.whatwg.org/multipage/#attr-template-shadowrootslotassignment
     make_atomic_setter!(SetShadowRootSlotAssignment, "shadowrootslotassignment");
 
-    /// <https://html.spec.whatwg.org/multipage/#dom-template-shadowrootclonable>
+    // https://html.spec.whatwg.org/multipage/#dom-template-shadowrootclonable
     make_bool_getter!(ShadowRootClonable, "shadowrootclonable");
 
-    /// <https://html.spec.whatwg.org/multipage/#dom-template-shadowrootclonable>
+    // https://html.spec.whatwg.org/multipage/#dom-template-shadowrootclonable
     make_bool_setter!(SetShadowRootClonable, "shadowrootclonable");
 
-    /// <https://html.spec.whatwg.org/multipage/#dom-template-shadowrootserializable>
+    // https://html.spec.whatwg.org/multipage/#dom-template-shadowrootserializable
     make_bool_getter!(ShadowRootSerializable, "shadowrootserializable");
 
-    /// <https://html.spec.whatwg.org/multipage/#dom-template-shadowrootserializable>
+    // https://html.spec.whatwg.org/multipage/#dom-template-shadowrootserializable
     make_bool_setter!(SetShadowRootSerializable, "shadowrootserializable");
 
     /// <https://html.spec.whatwg.org/multipage/#dom-template-content>

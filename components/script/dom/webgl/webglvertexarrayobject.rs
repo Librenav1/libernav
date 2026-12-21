@@ -67,12 +67,16 @@ impl WebGLVertexArrayObject {
         self.array_object.element_array_buffer()
     }
 
-    pub(crate) fn get_vertex_attrib(&self, index: u32) -> Option<Ref<'_, VertexAttribData>> {
-        self.array_object.get_vertex_attrib(index)
+    pub(crate) fn bind_element_array_buffer(
+        &self,
+        context: &WebGLRenderingContext,
+        buffer: Option<&WebGLBuffer>,
+    ) {
+        self.array_object.bind_element_array_buffer(context, buffer);
     }
 
-    pub(crate) fn set_vertex_attrib_type(&self, index: u32, type_: u32) {
-        self.array_object.set_vertex_attrib_type(index, type_);
+    pub(crate) fn get_vertex_attrib(&self, index: u32) -> Option<Ref<'_, VertexAttribData>> {
+        self.array_object.get_vertex_attrib(index)
     }
 
     pub(crate) fn vertex_attrib_pointer(

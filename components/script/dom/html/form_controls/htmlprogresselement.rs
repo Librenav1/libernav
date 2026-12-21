@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::Ref;
+use std::rc::Rc;
 
 use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix, local_name};
@@ -10,6 +11,7 @@ use js::context::JSContext;
 use js::rust::HandleObject;
 use script_bindings::cell::DomRefCell;
 use style::selector_parser::PseudoElement;
+use stylo_dom::ElementState;
 
 use crate::dom::bindings::codegen::Bindings::HTMLProgressElementBinding::HTMLProgressElementMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::Node_Binding::NodeMethods;
@@ -52,9 +54,12 @@ impl UAShadowRoot<ShadowTree> for HTMLProgressElement {
             .upcast::<Node>()
             .set_implemented_pseudo_element(PseudoElement::MozProgressBar);
 
-        let _ = self.shadow_tree.borrow_mut().insert(ShadowTree {
-            progress_bar: progress_bar.as_traced(),
-        });
+        let _ = self
+            .shadow_tree
+            .safe_borrow_mut(cx.no_gc())
+            .insert(ShadowTree {
+                progress_bar: progress_bar.as_traced(),
+            });
     }
 
     fn borrow_for_shadow_tree(&self) -> Ref<'_, Option<ShadowTree>> {
@@ -69,7 +74,12 @@ impl HTMLProgressElement {
         document: &Document,
     ) -> HTMLProgressElement {
         HTMLProgressElement {
-            htmlelement: HTMLElement::new_inherited(local_name, prefix, document),
+            htmlelement: HTMLElement::new_inherited_with_state(
+                ElementState::INDETERMINATE,
+                local_name,
+                prefix,
+                document,
+            ),
             labels_node_list: MutNullableDom::new(None),
             shadow_tree: Default::default(),
         }
@@ -82,9 +92,9 @@ impl HTMLProgressElement {
         document: &Document,
         proto: Option<HandleObject>,
     ) -> DomRoot<HTMLProgressElement> {
-        Node::reflect_node_with_proto(
+        Node::reflect_weak_referenceable_node_with_proto(
             cx,
-            Box::new(HTMLProgressElement::new_inherited(
+            Rc::new(HTMLProgressElement::new_inherited(
                 local_name, prefix, document,
             )),
             document,
@@ -208,6 +218,14 @@ impl VirtualMethods for HTMLProgressElement {
         );
         if is_important_attribute {
             self.update_state(cx);
+        }
+
+        if matches!(attr.local_name(), &local_name!("value")) {
+            self.upcast::<Element>().set_state(
+                cx.no_gc(),
+                ElementState::INDETERMINATE,
+                matches!(mutation, AttributeMutation::Removed),
+            );
         }
     }
 

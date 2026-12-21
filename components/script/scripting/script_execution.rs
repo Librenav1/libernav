@@ -11,18 +11,22 @@ use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use js::context::JSContext;
 use js::gc::Handle;
 use js::jsapi::{
-    ExceptionStackBehavior, Heap, JSObject, JSScript, ModuleErrorBehaviour, SetScriptPrivate,
+    ExceptionStackBehavior, HadFrontendErrors, Heap, JSObject, JSScript, ModuleErrorBehaviour,
+    SetScriptPrivate,
 };
-use js::jsval::{PrivateValue, UndefinedValue};
+use js::jsval::{JSVal, PrivateValue, UndefinedValue};
+use js::offthread::CompilationResult;
 use js::panic::maybe_resume_unwind;
 use js::rust::wrappers2::{
-    Compile1, JS_ClearPendingException, JS_ExecuteScript, JS_GetScriptPrivate,
-    JS_IsExceptionPending, JS_SetPendingException, ModuleEvaluate, ThrowOnModuleEvaluationFailure,
+    Compile1, ConvertFrontendErrorsToRuntimeErrors, InstantiateGlobalStencil,
+    JS_ClearPendingException, JS_ExecuteScript, JS_GetScriptPrivate, ModuleEvaluate,
+    ThrowOnModuleEvaluationFailure,
 };
 use js::rust::{
     CompileOptionsWrapper, HandleValue, MutableHandleValue, transform_str_to_source_text,
 };
 use script_bindings::cformat;
+use script_bindings::js::{JS_IsExceptionPending, JS_SetPendingException};
 use script_bindings::settings_stack::run_a_script;
 use script_bindings::trace::RootedTraceableBox;
 use servo_url::ServoUrl;
@@ -55,13 +59,94 @@ bitflags! {
 
 /// <https://html.spec.whatwg.org/multipage/#classic-script>
 #[derive(JSTraceable, MallocSizeOf)]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 pub(crate) struct ClassicScript {
-    /// On script parsing success this will be <https://html.spec.whatwg.org/multipage/#concept-script-record>
-    /// On failure <https://html.spec.whatwg.org/multipage/#concept-script-error-to-rethrow>
     #[ignore_malloc_size_of = "mozjs"]
-    pub record: Result<RootedTraceableBox<Heap<*mut JSScript>>, RethrowError>,
+    /// <https://html.spec.whatwg.org/multipage/#concept-script-record>
+    record: Option<Heap<*mut JSScript>>,
+    #[ignore_malloc_size_of = "mozjs"]
+    /// <https://html.spec.whatwg.org/multipage/#concept-script-error-to-rethrow>
+    /// For classic scripts the error to rethrow is always the parse error
+    error_to_rethrow: Option<Heap<JSVal>>,
     /// The options that were used when compiling this script.
     options: ScriptOptions,
+}
+
+impl ClassicScript {
+    #[expect(unsafe_code)]
+    fn record<'a>(&'a self) -> Option<Handle<'a, *mut JSScript>> {
+        self.record
+            .as_ref()
+            .map(|value| unsafe { Handle::from_raw(value.handle()) })
+    }
+
+    #[expect(unsafe_code)]
+    fn error_to_rethrow<'a>(&'a self) -> Option<HandleValue<'a>> {
+        self.error_to_rethrow
+            .as_ref()
+            .map(|value| unsafe { Handle::from_raw(value.handle()) })
+    }
+
+    pub(crate) fn has_rethrow_error(&self) -> bool {
+        self.error_to_rethrow.is_some()
+    }
+
+    #[expect(unsafe_code)]
+    pub(crate) fn from_stencil(
+        cx: &mut JSContext,
+        compilation_result: CompilationResult,
+        url: ServoUrl,
+        script_options: ScriptOptions,
+        fetch_options: ScriptFetchOptions,
+    ) -> RootedTraceableBox<ClassicScript> {
+        let mut classic_script = RootedTraceableBox::new(ClassicScript {
+            record: None,
+            error_to_rethrow: None,
+            options: script_options,
+        });
+
+        let CompilationResult {
+            stencil,
+            mut storage,
+            fc,
+            compile_options,
+        } = compilation_result;
+
+        match stencil {
+            Some(stencil) => {
+                debug_assert!(!stencil.is_null());
+                let instantiate_options = (&compile_options).into();
+
+                rooted!(&in(cx) let script = unsafe { InstantiateGlobalStencil(
+                    cx,
+                    &instantiate_options,
+                    *stencil,
+                    storage.as_mut_ptr(),
+                )});
+                maybe_associate_with_script(cx, script.handle(), url, fetch_options);
+
+                classic_script.record = Some(Heap::default());
+                classic_script.record.as_ref().unwrap().set(script.get());
+            },
+            None => {
+                debug_assert!(unsafe { HadFrontendErrors(*fc) });
+
+                let options = compile_options.read_only();
+                unsafe { ConvertFrontendErrorsToRuntimeErrors(cx, *fc, options) };
+
+                let error = RethrowError::from_pending_exception(cx);
+
+                classic_script.error_to_rethrow = Some(Heap::default());
+                classic_script
+                    .error_to_rethrow
+                    .as_ref()
+                    .unwrap()
+                    .set(error.handle().get());
+            },
+        }
+
+        classic_script
+    }
 }
 
 pub(crate) enum RethrowErrors {
@@ -82,7 +167,7 @@ impl GlobalScope {
         fetch_options: ScriptFetchOptions,
         introduction_type: Option<&'static CStr>,
         line_number: u32,
-    ) -> ClassicScript {
+    ) -> RootedTraceableBox<ClassicScript> {
         let mut script_source = ScriptSource {
             source,
             external: options.contains(ScriptOptions::External),
@@ -97,6 +182,15 @@ impl GlobalScope {
 
         // TODO Step 2. If scripting is disabled for settings, then set source to the empty string.
 
+        // Step 3. Let script be a new classic script that this algorithm will subsequently initialize.
+        // Step 7. Set script's muted errors to mutedErrors.
+        // Step 8. Set script's parse error and error to rethrow to null.
+        let mut script = RootedTraceableBox::new(ClassicScript {
+            record: None,
+            error_to_rethrow: None,
+            options,
+        });
+
         // TODO Step 4. Set script's settings object to settings.
 
         // TODO Step 9. Record classic script creation time given script and sourceURLForWindowScripts.
@@ -105,28 +199,34 @@ impl GlobalScope {
             fill_compile_options(cx, url.as_str(), options, introduction_type, line_number);
 
         // Step 10. Let result be ParseScript(source, settings's realm, script).
-        rooted!(&in(cx) let compiled_script = unsafe { Compile1(cx, compilation_options.ptr, &mut source) });
+        rooted!(&in(cx) let result = unsafe { Compile1(cx, compilation_options.ptr, &mut source) });
 
         // Step 11. If result is a list of errors, then:
-        let record = if compiled_script.get().is_null() {
+        if result.is_null() {
+            let error = RethrowError::from_pending_exception(cx);
+
             // Step 11.1. Set script's parse error and its error to rethrow to result[0].
+            script.error_to_rethrow = Some(Heap::default());
+            script
+                .error_to_rethrow
+                .as_ref()
+                .unwrap()
+                .set(error.handle().get());
+
             // Step 11.2. Return script.
-            Err(RethrowError::from_pending_exception(cx))
-        } else {
-            // Step 5. Set script's base URL to baseURL.
-            // Step 6. Set script's fetch options to options.
-            maybe_associate_with_script(cx, compiled_script.handle(), url, fetch_options);
+            return script;
+        }
 
-            Ok(RootedTraceableBox::from_box(Heap::boxed(
-                compiled_script.get(),
-            )))
-        };
+        // Step 5. Set script's base URL to baseURL.
+        // Step 6. Set script's fetch options to options.
+        maybe_associate_with_script(cx, result.handle(), url, fetch_options);
 
-        // Step 3. Let script be a new classic script that this algorithm will subsequently initialize.
-        // Step 7. Set script's muted errors to mutedErrors.
         // Step 12. Set script's record to result.
+        script.record = Some(Heap::default());
+        script.record.as_ref().unwrap().set(result.get());
+
         // Step 13. Return script.
-        ClassicScript { record, options }
+        script
     }
 
     /// <https://html.spec.whatwg.org/multipage/#run-a-classic-script>
@@ -134,7 +234,7 @@ impl GlobalScope {
     pub(crate) fn run_a_classic_script(
         &self,
         cx: &mut JSContext,
-        script: ClassicScript,
+        script: RootedTraceableBox<ClassicScript>,
         rethrow_errors: RethrowErrors,
         return_value: Option<MutableHandleValue>,
     ) -> ErrorResult {
@@ -163,26 +263,19 @@ impl GlobalScope {
             // Step 5. Let evaluationStatus be null.
             let mut result = false;
 
-            match script.record {
-                // Step 6. If script's error to rethrow is not null, then set evaluationStatus
-                // to ThrowCompletion(script's error to rethrow).
-                Err(error_to_rethrow) => unsafe {
-                    JS_SetPendingException(
-                        cx,
-                        error_to_rethrow.handle(),
-                        ExceptionStackBehavior::Capture,
-                    )
-                },
+            // Step 6. If script's error to rethrow is not null, then set evaluationStatus
+            // to ThrowCompletion(script's error to rethrow).
+            if let Some(error) = script.error_to_rethrow() {
+                JS_SetPendingException(cx, error, ExceptionStackBehavior::Capture);
+            } else if let Some(record) = script.record() {
                 // Step 7. Otherwise, set evaluationStatus to ScriptEvaluation(script's record).
-                Ok(record) => {
-                    rooted!(&in(cx) let mut fallback_value = UndefinedValue());
-                    let return_value = return_value.unwrap_or_else(|| fallback_value.handle_mut());
-                    result = unsafe { JS_ExecuteScript(cx, record.handle(), return_value) };
-                },
+                rooted!(&in(cx) let mut fallback_value = UndefinedValue());
+                let return_value = return_value.unwrap_or_else(|| fallback_value.handle_mut());
+                result = unsafe { JS_ExecuteScript(cx, record, return_value) };
             }
 
             // Step 8. If evaluationStatus is an abrupt completion, then:
-            if unsafe { JS_IsExceptionPending(cx) } {
+            if JS_IsExceptionPending(cx) {
                 warn!("Error evaluating script");
 
                 match (
@@ -243,7 +336,7 @@ impl GlobalScope {
     pub(crate) fn run_a_module_script(
         &self,
         cx: &mut JSContext,
-        module_tree: Rc<ModuleTree>,
+        module_tree: RootedTraceableBox<Rc<ModuleTree>>,
         _rethrow_errors: bool,
     ) {
         // Step 1. Let settings be the settings object of script.
@@ -265,23 +358,14 @@ impl GlobalScope {
         run_a_script::<DomTypeHolder, _, _>(cx, self, |cx| {
             // Step 6. If script's error to rethrow is not null, then set evaluationPromise to a
             // promise rejected with script's error to rethrow.
-            {
-                let module_error = module_tree.get_rethrow_error().borrow();
-                if let Some(exception) = &*module_error {
-                    unsafe {
-                        JS_SetPendingException(
-                            cx,
-                            exception.handle(),
-                            ExceptionStackBehavior::Capture,
-                        );
-                    }
-                    report_pending_exception(cx);
-                    return;
-                }
+            if let Some(exception) = module_tree.rethrow_error() {
+                JS_SetPendingException(cx, exception.handle(), ExceptionStackBehavior::Capture);
+                report_pending_exception(cx);
+                return;
             }
 
             // Step 7.1. Otherwise: Let record be script's record.
-            let record = module_tree.get_record().unwrap();
+            let record = module_tree.record().unwrap();
 
             // Step 7.2. Set evaluationPromise to record.Evaluate().
             rooted!(&in(cx) let mut rval = UndefinedValue());
@@ -371,14 +455,7 @@ pub(crate) fn maybe_associate_with_script(
     // When `ScriptPrivate` for the compiled script is undefined,
     // we need to set it so that it can be used in dynamic import context.
     if script_private.is_undefined() {
-        let module_script_data = Rc::new(BaseScript::new(
-            url,
-            fetch_options,
-            // We can't initialize an module owner here because
-            // the executing context of script might be different
-            // from the dynamic import script's executing context.
-            None,
-        ));
+        let module_script_data = Rc::new(BaseScript::new(url, fetch_options));
 
         unsafe {
             SetScriptPrivate(

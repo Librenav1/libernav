@@ -15,16 +15,16 @@ use js::context::JSContext;
 use js::jsapi::Heap;
 use js::jsval::JSVal;
 use js::rust::{HandleObject, MutableHandleValue};
-use net_traits::http_status::HttpStatus;
 use net_traits::image_cache::{
     ImageCache, ImageCacheResponseMessage, ImageCacheResult, ImageLoadListener,
     ImageOrMetadataAvailable, ImageResponse, PendingImageId,
 };
 use net_traits::request::{Destination, RequestBuilder, RequestId};
-use net_traits::{FetchMetadata, FetchResponseMsg, Metadata, NetworkError, ResourceFetchTiming};
+use net_traits::{FetchMetadata, FetchResponseMsg, NetworkError, ResourceFetchTiming};
 use pixels::RasterImage;
 use rustc_hash::FxHashSet;
 use script_bindings::cell::DomRefCell;
+use script_bindings::domstring::TracedDOMString;
 use script_bindings::reflector::reflect_dom_object_with_proto;
 use servo_url::{ImmutableOrigin, ServoUrl};
 use uuid::Uuid;
@@ -54,8 +54,9 @@ use crate::dom::permissionstatus::PermissionStatus;
 use crate::dom::promise::{Promise, RootedPromise};
 use crate::dom::serviceworkerglobalscope::ServiceWorkerGlobalScope;
 use crate::dom::serviceworkerregistration::ServiceWorkerRegistration;
-use crate::fetch::fetch::{RequestWithGlobalScope, create_a_potential_cors_request};
+use crate::fetch::fetch::{RequestWithGlobalScope, create_a_potential_cors_request_with_claim};
 use crate::fetch::network_listener::{self, FetchResponseListener, ResourceTimingListener};
+use crate::url::ensure_blob_referenced_by_url_is_kept_alive;
 // TODO: Service Worker API (persistent notification)
 // https://notifications.spec.whatwg.org/#service-worker-api
 
@@ -66,9 +67,9 @@ pub(crate) struct Notification {
     /// <https://notifications.spec.whatwg.org/#service-worker-registration>
     serviceworker_registration: Option<Dom<ServiceWorkerRegistration>>,
     /// <https://notifications.spec.whatwg.org/#concept-title>
-    title: DOMString,
+    title: TracedDOMString,
     /// <https://notifications.spec.whatwg.org/#body>
-    body: DOMString,
+    body: TracedDOMString,
     /// <https://notifications.spec.whatwg.org/#data>
     #[ignore_malloc_size_of = "mozjs"]
     data: Heap<JSVal>,
@@ -81,11 +82,11 @@ pub(crate) struct Notification {
     /// <https://notifications.spec.whatwg.org/#badge-url>
     badge: Option<USVString>,
     /// <https://notifications.spec.whatwg.org/#concept-language>
-    lang: DOMString,
+    lang: TracedDOMString,
     /// <https://notifications.spec.whatwg.org/#silent-preference-flag>
     silent: Option<bool>,
     /// <https://notifications.spec.whatwg.org/#tag>
-    tag: DOMString,
+    tag: TracedDOMString,
     /// <https://notifications.spec.whatwg.org/#concept-origin>
     #[no_trace] // ImmutableOrigin is not traceable
     origin: ImmutableOrigin,
@@ -103,15 +104,15 @@ pub(crate) struct Notification {
     #[no_trace] // RequestId is not traceable
     pending_request_ids: DomRefCell<FxHashSet<RequestId>>,
     /// <https://notifications.spec.whatwg.org/#image-resource>
-    #[ignore_malloc_size_of = "RasterImage"]
+    #[conditional_malloc_size_of]
     #[no_trace]
     image_resource: DomRefCell<Option<Arc<RasterImage>>>,
     /// <https://notifications.spec.whatwg.org/#icon-resource>
-    #[ignore_malloc_size_of = "RasterImage"]
+    #[conditional_malloc_size_of]
     #[no_trace]
     icon_resource: DomRefCell<Option<Arc<RasterImage>>>,
     /// <https://notifications.spec.whatwg.org/#badge-resource>
-    #[ignore_malloc_size_of = "RasterImage"]
+    #[conditional_malloc_size_of]
     #[no_trace]
     badge_resource: DomRefCell<Option<Arc<RasterImage>>>,
 }
@@ -222,20 +223,20 @@ impl Notification {
             eventtarget: EventTarget::new_inherited(),
             // A non-persistent notification is a notification whose service worker registration is null.
             serviceworker_registration: None,
-            title,
-            body,
+            title: title.traced(),
+            body: body.traced(),
             data: Heap::default(),
             dir,
             image,
             icon,
             badge,
-            lang,
+            lang: lang.traced(),
             silent,
             origin,
             vibration_pattern,
             timestamp,
             renotify,
-            tag,
+            tag: tag.traced(),
             require_interaction,
             actions,
             pending_request_ids: DomRefCell::new(Default::default()),
@@ -455,7 +456,7 @@ impl NotificationMethods<crate::DomTypeHolder> for Notification {
 
     /// <https://notifications.spec.whatwg.org/#dom-notification-title>
     fn Title(&self) -> DOMString {
-        self.title.clone()
+        self.title.clone().root()
     }
 
     /// <https://notifications.spec.whatwg.org/#dom-notification-dir>
@@ -465,17 +466,17 @@ impl NotificationMethods<crate::DomTypeHolder> for Notification {
 
     /// <https://notifications.spec.whatwg.org/#dom-notification-lang>
     fn Lang(&self) -> DOMString {
-        self.lang.clone()
+        self.lang.clone().root()
     }
 
     /// <https://notifications.spec.whatwg.org/#dom-notification-body>
     fn Body(&self) -> DOMString {
-        self.body.clone()
+        self.body.clone().root()
     }
 
     /// <https://notifications.spec.whatwg.org/#dom-notification-tag>
     fn Tag(&self) -> DOMString {
-        self.tag.clone()
+        self.tag.clone().root()
     }
 
     /// <https://notifications.spec.whatwg.org/#dom-notification-image>
@@ -580,8 +581,8 @@ struct Action {
     /// <https://notifications.spec.whatwg.org/#action-icon-url>
     icon_url: Option<USVString>,
     /// <https://notifications.spec.whatwg.org/#action-icon-resource>
-    #[ignore_malloc_size_of = "RasterImage"]
     #[no_trace]
+    #[conditional_malloc_size_of]
     icon_resource: DomRefCell<Option<Arc<RasterImage>>>,
 }
 
@@ -734,8 +735,6 @@ struct ResourceFetchListener {
     pending_image_id: PendingImageId,
     /// A reference to the global image cache.
     image_cache: Arc<dyn ImageCache>,
-    /// The notification instance which makes this request.
-    notification: Trusted<Notification>,
     /// Request status that indicates whether this request failed, and the reason.
     status: Result<(), NetworkError>,
     /// Resource URL of this request.
@@ -743,45 +742,29 @@ struct ResourceFetchListener {
 }
 
 impl FetchResponseListener for ResourceFetchListener {
-    fn process_request_body(&mut self, _: RequestId) {}
+    fn process_request_body(&mut self, _: &GlobalScope, _: RequestId) {}
 
     fn process_response(
         &mut self,
         _: &mut js::context::JSContext,
+        _: &GlobalScope,
         request_id: RequestId,
         metadata: Result<FetchMetadata, NetworkError>,
     ) {
-        self.image_cache.notify_pending_response(
-            self.pending_image_id,
-            FetchResponseMsg::ProcessResponse(request_id, metadata.clone()),
+        self.status = network_listener::check_response_status(
+            metadata.as_ref().ok().map(FetchMetadata::metadata),
         );
 
-        let metadata = metadata.ok().map(Into::into);
-
-        let status = metadata
-            .as_ref()
-            .map(|metadata: &Metadata| metadata.status.clone())
-            .unwrap_or_else(HttpStatus::new_error);
-
-        self.status = {
-            if status.is_success() {
-                Ok(())
-            } else if status.is_error() {
-                Err(NetworkError::ResourceLoadError(
-                    "No http status code received".to_owned(),
-                ))
-            } else {
-                Err(NetworkError::ResourceLoadError(format!(
-                    "HTTP error code {}",
-                    status.code()
-                )))
-            }
-        };
+        self.image_cache.notify_pending_response(
+            self.pending_image_id,
+            FetchResponseMsg::ProcessResponse(request_id, metadata),
+        );
     }
 
     fn process_response_chunk(
         &mut self,
         _: &mut js::context::JSContext,
+        _: &GlobalScope,
         request_id: RequestId,
         payload: Bytes,
     ) {
@@ -796,6 +779,7 @@ impl FetchResponseListener for ResourceFetchListener {
     fn process_response_eof(
         self,
         cx: &mut JSContext,
+        global: &GlobalScope,
         request_id: RequestId,
         response: Result<(), NetworkError>,
         timing: ResourceFetchTiming,
@@ -804,16 +788,16 @@ impl FetchResponseListener for ResourceFetchListener {
             self.pending_image_id,
             FetchResponseMsg::ProcessResponseEOF(request_id, response.clone(), timing.clone()),
         );
-        network_listener::submit_timing(cx, &self, &response, &timing);
+        network_listener::submit_timing(cx, global, &self, &response, &timing);
     }
 
     fn process_csp_violations(
         &mut self,
         cx: &mut js::context::JSContext,
+        global: &GlobalScope,
         _request_id: RequestId,
         violations: Vec<Violation>,
     ) {
-        let global = &self.resource_timing_global();
         global.report_csp_violations(cx, violations, None, None);
     }
 
@@ -829,18 +813,15 @@ impl ResourceTimingListener for ResourceFetchListener {
     fn resource_timing_information(&self) -> (InitiatorType, ServoUrl) {
         (InitiatorType::Other, self.url.clone())
     }
-
-    fn resource_timing_global(&self) -> DomRoot<GlobalScope> {
-        self.notification.root().global()
-    }
 }
 
 impl Notification {
     fn build_resource_request(&self, url: &ServoUrl) -> RequestBuilder {
         let global = &self.global();
-        create_a_potential_cors_request(
+        let url = ensure_blob_referenced_by_url_is_kept_alive(global, url.clone());
+        create_a_potential_cors_request_with_claim(
             None,
-            url.clone(),
+            url,
             Destination::Image,
             None, // TODO: check which CORS should be used
             None,
@@ -894,7 +875,7 @@ impl Notification {
 
         let cache_result = global.image_cache().get_cached_image_status(
             request.url.url(),
-            global.origin().immutable().clone(),
+            global.origin().immutable(),
             None, // TODO: check which CORS should be used
         );
         match cache_result {
@@ -1019,7 +1000,6 @@ impl Notification {
         let context = ResourceFetchListener {
             pending_image_id,
             image_cache: global.image_cache(),
-            notification: Trusted::new(self),
             url: request.url.url(),
             status: Ok(()),
         };

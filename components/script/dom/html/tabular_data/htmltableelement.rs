@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::Cell;
+use std::rc::Rc;
 
 use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix, QualName, local_name, ns};
@@ -77,9 +78,9 @@ impl HTMLTableElement {
         document: &Document,
         proto: Option<HandleObject>,
     ) -> DomRoot<HTMLTableElement> {
-        let n = Node::reflect_node_with_proto(
+        let n = Node::reflect_weak_referenceable_node_with_proto(
             cx,
-            Box::new(HTMLTableElement::new_inherited(
+            Rc::new(HTMLTableElement::new_inherited(
                 local_name, prefix, document,
             )),
             document,
@@ -563,7 +564,11 @@ impl VirtualMethods for HTMLTableElement {
 
     fn attribute_affects_presentational_hints(&self, attr: AttrRef<'_>) -> bool {
         match attr.local_name() {
-            &local_name!("width") | &local_name!("height") => true,
+            &local_name!("bgcolor") |
+            &local_name!("border") |
+            &local_name!("cellspacing") |
+            &local_name!("height") |
+            &local_name!("width") => true,
             _ => self
                 .super_type()
                 .unwrap()

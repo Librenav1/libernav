@@ -13,12 +13,13 @@ use crossbeam_channel::{Sender, unbounded};
 use devtools_traits::{DevtoolsPageInfo, ScriptToDevtoolsControlMsg};
 use dom_struct::dom_struct;
 use js::context::JSContext;
-use js::jsapi::{Heap, JSObject};
+use js::jsapi::JSObject;
 use js::jsval::UndefinedValue;
 use js::rust::{CustomAutoRooterGuard, HandleObject, HandleValue};
 use net_traits::request::Referrer;
 use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::reflect_dom_object_with_proto;
+#[cfg(feature = "devtools")]
 use servo_base::generic_channel;
 use servo_base::id::WorkerId;
 use servo_constellation_traits::{StructuredSerializedData, WorkerScriptLoadOrigin};
@@ -34,7 +35,7 @@ use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::structuredclone;
-use crate::dom::bindings::trace::{CustomTraceable, RootedTraceableBox};
+use crate::dom::bindings::trace::CustomTraceable;
 use crate::dom::dedicatedworkerglobalscope::{
     DedicatedWorkerGlobalScope, DedicatedWorkerScriptMsg,
 };
@@ -249,7 +250,7 @@ impl WorkerMethods<crate::DomTypeHolder> for Worker {
         #[cfg(feature = "webgl")]
         let webgl_chan = global
             .downcast::<Window>()
-            .and_then(|window| window.webgl_chan_value());
+            .and_then(|window| window.webgl_chan());
         let init = prepare_workerscope_init(
             global,
             #[cfg(feature = "devtools")]
@@ -291,7 +292,7 @@ impl WorkerMethods<crate::DomTypeHolder> for Worker {
             context_sender,
             global.insecure_requests_policy(),
             global.policy_container(),
-            global.font_context(),
+            Arc::new(global.font_context().new_for_worker()),
         );
 
         let context = context_receiver
@@ -331,7 +332,7 @@ impl WorkerMethods<crate::DomTypeHolder> for Worker {
             options
                 .transfer
                 .iter()
-                .map(|js: &RootedTraceableBox<Heap<*mut JSObject>>| js.get())
+                .map(|js| js.get())
                 .collect::<Vec<_>>());
         self.post_message_impl(cx, message, guard)
     }

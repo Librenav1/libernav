@@ -3,12 +3,15 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use dom_struct::dom_struct;
+#[cfg(feature = "gamepad")]
 use embedder_traits::GamepadSupportedHapticEffects;
 use js::context::JSContext;
 use js::conversions::ToJSValConvertible;
 use js::jsapi::Heap;
 use js::jsval::{JSVal, UndefinedValue};
 use js::rust::MutableHandleValue;
+#[cfg(feature = "gamepad")]
+use script_bindings::codegen::GenericBindings::GamepadBinding::GamepadMappingType;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
 use webxr_api::{Handedness, InputFrame, InputId, InputSource, TargetRayMode};
 
@@ -17,6 +20,7 @@ use crate::dom::bindings::codegen::Bindings::XRInputSourceBinding::{
 };
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
+#[cfg(feature = "gamepad")]
 use crate::dom::gamepad::Gamepad;
 use crate::dom::window::Window;
 use crate::dom::xrhand::XRHand;
@@ -35,11 +39,16 @@ pub(crate) struct XRInputSource {
     hand: MutNullableDom<XRHand>,
     #[ignore_malloc_size_of = "mozjs"]
     profiles: Heap<JSVal>,
+    #[cfg(feature = "gamepad")]
     gamepad: Dom<Gamepad>,
 }
 
 impl XRInputSource {
-    fn new_inherited(session: &XRSession, info: InputSource, gamepad: &Gamepad) -> XRInputSource {
+    fn new_inherited(
+        session: &XRSession,
+        info: InputSource,
+        #[cfg(feature = "gamepad")] gamepad: &Gamepad,
+    ) -> XRInputSource {
         XRInputSource {
             reflector: Reflector::new(),
             session: Dom::from_ref(session),
@@ -48,6 +57,7 @@ impl XRInputSource {
             grip_space: Default::default(),
             hand: Default::default(),
             profiles: Heap::default(),
+            #[cfg(feature = "gamepad")]
             gamepad: Dom::from_ref(gamepad),
         }
     }
@@ -59,12 +69,13 @@ impl XRInputSource {
         info: InputSource,
     ) -> DomRoot<XRInputSource> {
         // <https://www.w3.org/TR/webxr-gamepads-module-1/#gamepad-differences>
+        #[cfg(feature = "gamepad")]
         let gamepad = Gamepad::new(
             cx,
             window,
             0,
             String::new(),
-            "xr-standard".into(),
+            GamepadMappingType::Xr_standard,
             (-1.0, 1.0),
             (0.0, 1.0),
             GamepadSupportedHapticEffects {
@@ -76,7 +87,12 @@ impl XRInputSource {
 
         let source = reflect_dom_object(
             cx,
-            Box::new(XRInputSource::new_inherited(session, info, &gamepad)),
+            Box::new(XRInputSource::new_inherited(
+                session,
+                info,
+                #[cfg(feature = "gamepad")]
+                &gamepad,
+            )),
             window,
         );
 
@@ -97,18 +113,22 @@ impl XRInputSource {
     }
 
     pub(crate) fn update_gamepad_state(&self, frame: InputFrame) {
-        frame
-            .button_values
-            .iter()
-            .enumerate()
-            .for_each(|(i, value)| {
-                self.gamepad.map_and_normalize_buttons(i, *value as f64);
+        #[cfg(feature = "gamepad")]
+        {
+            frame
+                .button_values
+                .iter()
+                .enumerate()
+                .for_each(|(i, value)| {
+                    self.gamepad.map_and_normalize_buttons(i, *value as f64);
+                });
+            frame.axis_values.iter().enumerate().for_each(|(i, value)| {
+                self.gamepad.map_and_normalize_axes(i, *value as f64);
             });
-        frame.axis_values.iter().enumerate().for_each(|(i, value)| {
-            self.gamepad.map_and_normalize_axes(i, *value as f64);
-        });
+        }
     }
 
+    #[cfg(feature = "gamepad")]
     pub(crate) fn gamepad(&self) -> &Gamepad {
         &self.gamepad
     }
@@ -166,6 +186,7 @@ impl XRInputSourceMethods<crate::DomTypeHolder> for XRInputSource {
     }
 
     /// <https://www.w3.org/TR/webxr-gamepads-module-1/#xrinputsource-interface>
+    #[cfg(feature = "gamepad")]
     fn GetGamepad(&self) -> Option<DomRoot<Gamepad>> {
         Some(DomRoot::from_ref(&*self.gamepad))
     }

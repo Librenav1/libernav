@@ -60,10 +60,10 @@ impl DOMTokenList {
     fn check_token_exceptions(&self, token: &DOMString) -> Fallible<Atom> {
         let token = token.str();
         match &*token {
-            "" => Err(Error::Syntax(None)),
-            slice if slice.find(HTML_SPACE_CHARACTERS).is_some() => {
-                Err(Error::InvalidCharacter(None))
-            },
+            "" => Err(Error::Syntax(Some("Token is empty".into()))),
+            slice if slice.find(HTML_SPACE_CHARACTERS).is_some() => Err(Error::InvalidCharacter(
+                Some("Token contains whitespace".into()),
+            )),
             slice => Ok(Atom::from(slice)),
         }
     }
@@ -100,22 +100,26 @@ impl DOMTokenList {
 impl DOMTokenListMethods<crate::DomTypeHolder> for DOMTokenList {
     /// <https://dom.spec.whatwg.org/#dom-domtokenlist-length>
     fn Length(&self) -> u32 {
-        self.element.get_tokenlist_attribute(&self.local_name).len() as u32
+        self.element
+            .with_tokenlist_attribute(&self.local_name, |tokens| tokens.len() as u32)
+            .unwrap_or(0)
     }
 
     /// <https://dom.spec.whatwg.org/#dom-domtokenlist-item>
     fn Item(&self, index: u32) -> Option<DOMString> {
         self.element
-            .get_tokenlist_attribute(&self.local_name)
-            .get(index as usize)
-            .map(|token| DOMString::from(&**token))
+            .with_tokenlist_attribute(&self.local_name, |tokens| {
+                tokens
+                    .get(index as usize)
+                    .map(|token| DOMString::from(&**token))
+            })
+            .flatten()
     }
 
     /// <https://dom.spec.whatwg.org/#dom-domtokenlist-contains>
     fn Contains(&self, token: DOMString) -> bool {
         self.element
-            .get_tokenlist_attribute(&self.local_name)
-            .contains(&Atom::from(token))
+            .any_tokenlist_attribute(&self.local_name, |atom| **atom == *token)
     }
 
     /// <https://dom.spec.whatwg.org/#dom-domtokenlist-add>
@@ -189,11 +193,13 @@ impl DOMTokenListMethods<crate::DomTypeHolder> for DOMTokenList {
     ) -> Fallible<bool> {
         if token.is_empty() || new_token.is_empty() {
             // Step 1.
-            return Err(Error::Syntax(None));
+            return Err(Error::Syntax(Some("Token is empty".into())));
         }
         if token.contains_html_space_characters() || new_token.contains_html_space_characters() {
             // Step 2.
-            return Err(Error::InvalidCharacter(None));
+            return Err(Error::InvalidCharacter(Some(
+                "Token contains whitespace".into(),
+            )));
         }
         // Steps 3-4.
         let token = Atom::from(token);

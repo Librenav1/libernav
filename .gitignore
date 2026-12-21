@@ -81,8 +81,8 @@ justfile
 # devcontainer
 devcontainer-lock.json
 
-# AI tooling and local configs
-.gemini/
-.codex/
-.cursorrules
-.cursor/
+# WPT Manifest files (cached and generated)
+tests/wpt/meta/MANIFEST.json
+tests/wpt/webgpu/meta/MANIFEST.json
+tests/wpt/webgl/meta/MANIFEST.json
+tests/wpt/mozilla/meta/MANIFEST.json

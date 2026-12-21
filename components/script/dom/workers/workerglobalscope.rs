@@ -4,7 +4,7 @@
 
 #![cfg_attr(crown, allow(crown::jscontext_first_arg))]
 
-use std::cell::{OnceCell, RefCell, RefMut};
+use std::cell::{Cell, OnceCell, RefCell, RefMut};
 use std::collections::HashSet;
 use std::default::Default;
 use std::rc::Rc;
@@ -21,12 +21,12 @@ use encoding_rs::UTF_8;
 use fonts::FontContext;
 use headers::{HeaderMapExt, ReferrerPolicy as ReferrerPolicyHeader};
 use js::context::JSContext;
+#[cfg(feature = "devtools")]
 use js::conversions::ToJSValConvertible;
 use js::jsapi::{Heap, JSContext as RawJSContext, Value};
 use js::realm::CurrentRealm;
 use js::rust::{HandleValue, MutableHandleValue, ParentRuntime};
 use mime::Mime;
-use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::policy_container::PolicyContainer;
 use net_traits::request::{
     CredentialsMode, Destination, InsecureRequestsPolicy, ParserMetadata, RequestBuilder, RequestId,
@@ -35,8 +35,12 @@ use net_traits::{FetchMetadata, Metadata, NetworkError, ReferrerPolicy, Resource
 use profile_traits::mem::{ProcessReports, perform_memory_report};
 use script_bindings::callback::RootedCallback;
 use script_bindings::cell::{DomRefCell, Ref};
+#[cfg(feature = "devtools")]
 use script_bindings::conversions::root_from_handlevalue;
+use script_bindings::domstring::TracedDOMString;
+#[cfg(feature = "devtools")]
 use script_bindings::reflector::DomObject;
+#[cfg(feature = "devtools")]
 use script_bindings::root::rooted_heap_handle;
 use script_bindings::trace::CustomTraceable;
 use servo_base::cross_process_instant::CrossProcessInstant;
@@ -46,6 +50,7 @@ use servo_base::id::{PipelineId, PipelineNamespace, WorkerId};
 use servo_canvas_traits::webgl::WebGLChan;
 use servo_constellation_traits::WorkerGlobalScopeInit;
 use servo_url::{MutableOrigin, ServoUrl};
+use style::Atom;
 use timers::TimerScheduler;
 use uuid::Uuid;
 
@@ -66,14 +71,13 @@ use crate::dom::bindings::codegen::UnionTypes::{
 use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::refcounted::Trusted;
-use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
 use crate::dom::bindings::str::{DOMString, USVString};
 use crate::dom::bindings::trace::HashMapTracedValues;
 use crate::dom::bindings::utils::define_all_exposed_interfaces;
-#[cfg(feature = "webcrypto")]
 use crate::dom::crypto::Crypto;
 use crate::dom::csp::{GlobalCspReporting, Violation, parse_csp_list_from_metadata};
+use crate::dom::css::fontfaceset::FontFaceSet;
 #[cfg(feature = "devtools")]
 use crate::dom::debugger::debuggerglobalscope::DebuggerGlobalScope;
 use crate::dom::dedicatedworkerglobalscope::DedicatedWorkerGlobalScope;
@@ -89,7 +93,7 @@ use crate::dom::serviceworker::cachestorage::CacheStorage;
 use crate::dom::sharedworkerglobalscope::SharedWorkerGlobalScope;
 use crate::dom::trustedtypes::trustedscripturl::TrustedScriptURL;
 use crate::dom::trustedtypes::trustedtypepolicyfactory::TrustedTypePolicyFactory;
-use crate::dom::types::ImageBitmap;
+use crate::dom::types::{EventTarget, ImageBitmap};
 #[cfg(feature = "webgpu")]
 use crate::dom::webgpu::identityhub::IdentityHub;
 use crate::dom::window::{base64_atob, base64_btoa};
@@ -111,6 +115,7 @@ use crate::scripting::script_execution::{RethrowErrors, ScriptOptions};
 use crate::scripting::script_module::{ModuleRequest, ModuleStatus};
 use crate::tasks::task::TaskCanceller;
 use crate::tasks::task_manager::TaskManager;
+use crate::url::ensure_blob_referenced_by_url_is_kept_alive;
 
 #[cfg(feature = "devtools")]
 pub(crate) type WorkerDevtoolsControlMsg = DevtoolScriptControlMsg;
@@ -157,14 +162,17 @@ pub(crate) fn prepare_workerscope_init(
         pipeline_id: global.pipeline_id(),
         origin: global.origin().immutable().clone(),
         inherited_secure_context: Some(global.is_secure_context()),
+        inherited_upgrade_insecure_navigations_set: global
+            .upgrade_insecure_navigations_set()
+            .clone(),
         unminify_js: global.unminify_js(),
         #[cfg(feature = "webgl")]
         webgl_chan,
+        online: global.online(),
     }
 }
 
 pub(crate) struct ScriptFetchContext {
-    scope: Trusted<WorkerGlobalScope>,
     response: Option<Metadata>,
     body_bytes: BytesMut,
     url: ServoUrl,
@@ -172,13 +180,8 @@ pub(crate) struct ScriptFetchContext {
 }
 
 impl ScriptFetchContext {
-    pub(crate) fn new(
-        scope: Trusted<WorkerGlobalScope>,
-        url: ServoUrl,
-        policy_container: Arc<PolicyContainer>,
-    ) -> ScriptFetchContext {
+    pub(crate) fn new(url: ServoUrl, policy_container: Arc<PolicyContainer>) -> ScriptFetchContext {
         ScriptFetchContext {
-            scope,
             response: None,
             body_bytes: BytesMut::new(),
             url,
@@ -188,30 +191,39 @@ impl ScriptFetchContext {
 }
 
 impl FetchResponseListener for ScriptFetchContext {
-    fn process_request_body(&mut self, _request_id: RequestId) {}
+    fn process_request_body(&mut self, _: &GlobalScope, _request_id: RequestId) {}
 
     fn process_response(
         &mut self,
         _: &mut JSContext,
+        _: &GlobalScope,
         _request_id: RequestId,
         metadata: Result<FetchMetadata, NetworkError>,
     ) {
         self.response = metadata.ok().map(Into::into);
     }
 
-    fn process_response_chunk(&mut self, _: &mut JSContext, _: RequestId, chunk: Bytes) {
+    fn process_response_chunk(
+        &mut self,
+        _: &mut JSContext,
+        _: &GlobalScope,
+        _: RequestId,
+        chunk: Bytes,
+    ) {
         self.body_bytes.extend_from_slice(&chunk);
     }
 
     fn process_response_eof(
         mut self,
         cx: &mut JSContext,
+        global: &GlobalScope,
         _request_id: RequestId,
         response: Result<(), NetworkError>,
         timing: ResourceFetchTiming,
     ) {
-        let scope = self.scope.root();
-
+        let scope = global
+            .downcast::<WorkerGlobalScope>()
+            .expect("Should always be a WorkerGlobalScope here");
         if response
             .as_ref()
             .inspect_err(|e| error!("error loading script {} ({:?})", self.url, e))
@@ -257,11 +269,9 @@ impl FetchResponseListener for ScriptFetchContext {
         // Step 4 Let sourceText be the result of UTF-8 decoding bodyBytes.
         let (source, _) = UTF_8.decode_with_bom_removal(&self.body_bytes);
 
-        let global_scope = scope.upcast::<GlobalScope>();
-
         // Step 5 Let script be the result of creating a classic script using
         // sourceText, settingsObject, response's URL, and the default script fetch options.
-        let script = global_scope.create_a_classic_script(
+        let script = global.create_a_classic_script(
             cx,
             source,
             scope.worker_url.borrow().clone(),
@@ -274,20 +284,19 @@ impl FetchResponseListener for ScriptFetchContext {
         // Step 6 Run onComplete given script.
         scope.on_complete(cx, Some(Script::Classic(script)));
 
-        submit_timing(cx, &self, &response, &timing);
+        submit_timing(cx, global, &self, &response, &timing);
     }
 
     fn process_csp_violations(
         &mut self,
         _cx: &mut JSContext,
+        global: &GlobalScope,
         _request_id: RequestId,
         violations: Vec<content_security_policy::Violation>,
     ) {
-        let scope = self.scope.root();
-
-        if let Some(worker_scope) = scope.downcast::<DedicatedWorkerGlobalScope>() {
+        if let Some(worker_scope) = global.downcast::<DedicatedWorkerGlobalScope>() {
             worker_scope.report_csp_violations(violations);
-        } else if let Some(worker_scope) = scope.downcast::<SharedWorkerGlobalScope>() {
+        } else if let Some(worker_scope) = global.downcast::<SharedWorkerGlobalScope>() {
             worker_scope.report_csp_violations(violations);
         }
     }
@@ -302,10 +311,6 @@ impl ResourceTimingListener for ScriptFetchContext {
     fn resource_timing_information(&self) -> (InitiatorType, ServoUrl) {
         (InitiatorType::Other, self.url.clone())
     }
-
-    fn resource_timing_global(&self) -> DomRoot<GlobalScope> {
-        self.scope.root().global()
-    }
 }
 
 /// <https://html.spec.whatwg.org/multipage/#the-workerglobalscope-common-interface>
@@ -313,7 +318,7 @@ impl ResourceTimingListener for ScriptFetchContext {
 pub(crate) struct WorkerGlobalScope {
     globalscope: GlobalScope,
 
-    worker_name: DOMString,
+    worker_name: TracedDOMString,
     worker_type: WorkerType,
 
     #[no_trace]
@@ -327,21 +332,19 @@ pub(crate) struct WorkerGlobalScope {
     runtime: DomRefCell<Option<Runtime>>,
     location: MutNullableDom<WorkerLocation>,
     navigator: MutNullableDom<WorkerNavigator>,
-    #[cfg(feature = "webcrypto")]
     crypto: MutNullableDom<Crypto>,
+    fonts: MutNullableDom<FontFaceSet>,
     #[no_trace]
     /// <https://html.spec.whatwg.org/multipage/#the-workerglobalscope-common-interface:policy-container>
     #[conditional_malloc_size_of]
     policy_container: DomRefCell<Arc<PolicyContainer>>,
 
-    #[ignore_malloc_size_of = "Defined in base"]
     #[no_trace]
     /// A `Sender` for sending messages to devtools. This is unused but is stored here to
     /// keep the channel alive.
     #[cfg(feature = "devtools")]
     _devtools_sender: Option<GenericSender<DevtoolScriptControlMsg>>,
 
-    #[ignore_malloc_size_of = "Defined in base"]
     #[no_trace]
     /// A `Receiver` for receiving messages from devtools.
     #[cfg(feature = "devtools")]
@@ -403,6 +406,9 @@ pub(crate) struct WorkerGlobalScope {
     /// <https://html.spec.whatwg.org/multipage/#concept-settings-object-module-map>
     #[ignore_malloc_size_of = "mozjs"]
     module_map: DomRefCell<HashMapTracedValues<ModuleRequest, ModuleStatus>>,
+
+    /// Whether the network is considered to be online as reported by the embedder.
+    online: Cell<bool>,
 }
 
 impl WorkerGlobalScope {
@@ -441,11 +447,12 @@ impl WorkerGlobalScope {
                 #[cfg(feature = "webgpu")]
                 gpu_id_hub,
                 init.inherited_secure_context,
+                init.inherited_upgrade_insecure_navigations_set,
                 init.unminify_js,
             ),
             caches: Default::default(),
             worker_id: init.worker_id,
-            worker_name,
+            worker_name: worker_name.traced(),
             worker_type,
             worker_url: DomRefCell::new(worker_url),
             closing: closing.clone(),
@@ -453,8 +460,8 @@ impl WorkerGlobalScope {
             runtime: DomRefCell::new(Some(runtime)),
             location: Default::default(),
             navigator: Default::default(),
-            #[cfg(feature = "webcrypto")]
             crypto: Default::default(),
+            fonts: Default::default(),
             policy_container: Default::default(),
             #[cfg(feature = "devtools")]
             devtools_receiver,
@@ -479,7 +486,12 @@ impl WorkerGlobalScope {
             origin: MutableOrigin::new(init.origin),
             font_context,
             module_map: Default::default(),
+            online: init.online.into(),
         }
+    }
+
+    pub(crate) fn online(&self) -> bool {
+        self.online.get()
     }
 
     pub(crate) fn module_map(
@@ -554,11 +566,21 @@ impl WorkerGlobalScope {
     }
 
     pub(crate) fn worker_name(&self) -> DOMString {
-        self.worker_name.clone()
+        self.worker_name.clone().root()
     }
 
     pub(crate) fn worker_id(&self) -> WorkerId {
         self.worker_id
+    }
+
+    /// The debugger global for this worker, if devtools created one.
+    #[cfg(feature = "devtools")]
+    pub(crate) fn debugger_global(
+        &self,
+        cx: &mut JSContext,
+    ) -> Option<DomRoot<DebuggerGlobalScope>> {
+        let debugger_global_handle = rooted_heap_handle(self, |this| &this.debugger_global);
+        root_from_handlevalue::<DebuggerGlobalScope>(cx, debugger_global_handle).ok()
     }
 
     pub(crate) fn pipeline_id(&self) -> PipelineId {
@@ -676,12 +698,8 @@ impl WorkerGlobalScope {
     pub(crate) fn on_complete(&self, cx: &mut JSContext, script: Option<Script>) {
         // Step 1. If script is null or if script's error to rethrow is non-null, then:
         let script = match script {
-            Some(Script::Classic(script)) if script.record.is_ok() => Script::Classic(script),
-            Some(Script::Module(module_tree))
-                if module_tree.get_rethrow_error().borrow().is_none() =>
-            {
-                Script::Module(module_tree)
-            },
+            Some(Script::Classic(script)) if !script.has_rethrow_error() => Script::Classic(script),
+            Some(Script::Module(module)) if !module.has_rethrow_error() => Script::Module(module),
             _ => {
                 // Step 1.1. Queue a global task on the DOM manipulation task source given
                 // worker's relevant global object to fire an event named error at worker.
@@ -755,13 +773,29 @@ impl WorkerGlobalScope {
         // Step 3. Initialize worker global scope's policy container given worker global scope, response, and inside settings.
         self.initialize_policy_container_for_worker_global_scope(metadata, policy_container);
         self.set_endpoints_list(ReportingEndpoint::parse_reporting_endpoints_header(
-            &metadata.final_url.clone(),
+            &metadata.final_url,
             &metadata.headers,
         ));
     }
 
     pub(crate) fn origin(&self) -> MutableOrigin {
         self.origin.clone()
+    }
+
+    /// Set the network online state of this worker, returning `true` if anything changed
+    /// and `false` otherwise.
+    pub(crate) fn set_network_online_state(&self, online: bool) -> bool {
+        let previously_online = self.online.replace(online);
+        if previously_online == online {
+            return false;
+        }
+
+        let event_name = Atom::from(if online { "online" } else { "offline" });
+        self.globalscope
+            .task_manager()
+            .networking_task_source()
+            .queue_simple_event(self.globalscope.upcast::<EventTarget>(), event_name);
+        true
     }
 }
 
@@ -803,31 +837,30 @@ impl WorkerGlobalScopeMethods<crate::DomTypeHolder> for WorkerGlobalScope {
             // Step 3: Append the result of invoking the Get Trusted Type compliant string algorithm
             // with TrustedScriptURL, this's relevant global object, url, "WorkerGlobalScope importScripts",
             // and "script" to urlStrings.
+            let global_scope = self.upcast::<GlobalScope>();
             let url = TrustedScriptURL::get_trusted_type_compliant_string(
                 cx,
-                self.upcast::<GlobalScope>(),
+                global_scope,
                 url,
                 "WorkerGlobalScope importScripts",
             )?;
             let url = self.worker_url.borrow().join(&url.str());
-            match url {
-                Ok(url) => urls.push(url),
+            let url = match url {
+                Ok(url) => ensure_blob_referenced_by_url_is_kept_alive(global_scope, url),
                 Err(_) => return Err(Error::Syntax(None)),
             };
+            urls.push(url);
         }
 
         for url in urls {
             let global_scope = self.upcast::<GlobalScope>();
-            let request = RequestBuilder::new(
-                global_scope.webview_id(),
-                UrlWithBlobClaim::from_url_without_having_claimed_blob(url.clone()),
-                global_scope.get_referrer(),
-            )
-            .destination(Destination::Script)
-            .credentials_mode(CredentialsMode::Include)
-            .parser_metadata(ParserMetadata::NotParserInserted)
-            .use_url_credentials(true)
-            .with_global_scope(global_scope);
+            let request =
+                RequestBuilder::new(global_scope.webview_id(), url, global_scope.get_referrer())
+                    .destination(Destination::Script)
+                    .credentials_mode(CredentialsMode::Include)
+                    .parser_metadata(ParserMetadata::NotParserInserted)
+                    .use_url_credentials(true)
+                    .with_global_scope(global_scope);
 
             // https://html.spec.whatwg.org/multipage/#fetch-a-classic-worker-imported-script
             let (url, bytes, muted_errors) = match load_whole_resource(
@@ -848,8 +881,8 @@ impl WorkerGlobalScopeMethods<crate::DomTypeHolder> for WorkerGlobalScope {
 
                     // Step 7: Check if the MIME type is not a JavaScript MIME type
                     let not_a_javascript_mime_type =
-                        !metadata.content_type.clone().is_some_and(|ct| {
-                            let mime: Mime = ct.into_inner().into();
+                        !metadata.content_type.is_some_and(|content_type| {
+                            let mime: Mime = content_type.into_inner().into();
                             SCRIPT_JS_MIMES.contains(&mime.essence_str())
                         });
                     if not_a_javascript_mime_type {
@@ -934,8 +967,17 @@ impl WorkerGlobalScopeMethods<crate::DomTypeHolder> for WorkerGlobalScope {
         self.navigator.or_init(|| WorkerNavigator::new(cx, self))
     }
 
+    /// <https://drafts.csswg.org/css-font-loading/#font-face-source>
+    fn Fonts(&self, cx: &mut JSContext) -> DomRoot<FontFaceSet> {
+        self.fonts.or_init(|| {
+            let fonts = FontFaceSet::new(cx, self.upcast(), None);
+            // A worker's font source starts out empty, so there is nothing to wait for.
+            fonts.maybe_switch_worker_set_to_loaded(cx);
+            fonts
+        })
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#dfn-Crypto>
-    #[cfg(feature = "webcrypto")]
     fn Crypto(&self, cx: &mut JSContext) -> DomRoot<Crypto> {
         self.crypto
             .or_init(|| Crypto::new(cx, self.upcast::<GlobalScope>()))
@@ -1143,6 +1185,10 @@ impl WorkerGlobalScope {
         if self.is_closing() {
             return false;
         }
+
+        let mut realm = enter_auto_realm(cx, self);
+        let cx = &mut realm;
+
         match msg {
             CommonScriptMsg::Task(_, task, _, _) => task.run_box(cx),
             CommonScriptMsg::CollectReports(reports_chan) => {

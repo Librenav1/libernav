@@ -6,6 +6,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use atomic_refcell::AtomicRefCell;
 use bytes::Bytes;
 use dom_struct::dom_struct;
 use euclid::default::Size2D;
@@ -16,13 +17,11 @@ use layout_api::{HTMLMediaData, MediaMetadata};
 use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::fetch::fetch_controller::FetchController;
 use net_traits::image_cache::{
-    ImageCache, ImageCacheResult, ImageLoadListener, ImageOrMetadataAvailable, ImageResponse,
-    PendingImageId,
+    ImageCache, ImageCacheResult, ImageOrMetadataAvailable, ImageResponse, PendingImageId,
 };
 use net_traits::request::{CredentialsMode, Destination, RequestBuilder, RequestId};
 use net_traits::{
-    CoreResourceThread, FetchMetadata, FetchResponseMsg, Metadata, NetworkError,
-    ResourceFetchTiming,
+    CoreResourceThread, FetchMetadata, FetchResponseMsg, NetworkError, ResourceFetchTiming,
 };
 use pixels::{Snapshot, SnapshotAlphaMode, SnapshotPixelFormat};
 use script_bindings::cell::DomRefCell;
@@ -31,6 +30,7 @@ use servo_media::player::video::VideoFrame;
 use servo_url::ServoUrl;
 use style::attr::{AttrValue, LengthOrPercentageOrAuto};
 
+use crate::dom::bindings::cell::AtomicSafeBorrowMut;
 use crate::dom::bindings::codegen::Bindings::HTMLVideoElementBinding::HTMLVideoElementMethods;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::refcounted::Trusted;
@@ -60,14 +60,13 @@ pub(crate) struct HTMLVideoElement {
     video_height: Cell<Option<u32>>,
     /// <https://html.spec.whatwg.org/multipage/#dom-video-poster>
     #[no_trace]
-    poster_url: DomRefCell<Option<UrlWithBlobClaim>>,
+    poster_url: AtomicRefCell<Option<UrlWithBlobClaim>>,
     /// Incremented whenever tasks associated with this element are cancelled.
     generation_id: Cell<u32>,
     /// Load event blocker. Will block the load event while the poster frame
     /// is being fetched.
     load_blocker: DomRefCell<Option<LoadBlocker>>,
     /// A copy of the last frame
-    #[ignore_malloc_size_of = "VideoFrame"]
     #[no_trace]
     last_frame: DomRefCell<Option<VideoFrame>>,
     #[cfg(feature = "webgpu")]
@@ -254,7 +253,7 @@ impl HTMLVideoElement {
         let image_cache = window.image_cache();
         let cache_result = image_cache.get_cached_image_status(
             poster_url.url(),
-            window.origin().immutable().clone(),
+            window.origin().immutable(),
             None,
         );
 
@@ -281,7 +280,7 @@ impl HTMLVideoElement {
 
         let trusted_node = Trusted::new(self);
         let generation = self.generation_id();
-        let callback = window.register_image_cache_listener(id, move |response, cx| {
+        window.register_image_cache_listener(id, move |response, cx| {
             let element = trusted_node.root();
 
             // Ignore any image response for a previous request that has been discarded.
@@ -290,8 +289,6 @@ impl HTMLVideoElement {
             }
             element.process_image_response(cx, response.response);
         });
-
-        image_cache.add_listener(ImageLoadListener::new(callback, window.pipeline_id(), id));
     }
 
     /// <https://html.spec.whatwg.org/multipage/#poster-frame>
@@ -325,7 +322,7 @@ impl HTMLVideoElement {
         let blocker = &self.load_blocker;
         LoadBlocker::terminate(cx, blocker);
         let document = self.owner_document();
-        *blocker.borrow_mut() = Some(LoadBlocker::new(
+        *blocker.safe_borrow_mut(cx.no_gc()) = Some(LoadBlocker::new(
             &document,
             LoadType::Image(poster_url.url()),
         ));
@@ -489,34 +486,41 @@ struct PosterFrameFetchContext {
 }
 
 impl FetchResponseListener for PosterFrameFetchContext {
-    fn process_request_body(&mut self, _: RequestId) {
+    fn process_request_body(&mut self, _: &GlobalScope, _: RequestId) {
         self.fetch_controller.ignore()
     }
 
     fn process_response(
         &mut self,
         _: &mut JSContext,
+        _: &GlobalScope,
         request_id: RequestId,
         metadata: Result<FetchMetadata, NetworkError>,
     ) {
+        // A network error is already handled in `notify_pending_response`,
+        // so no need to start the abort procedure.
+        let status_is_bad = metadata
+            .as_ref()
+            .is_ok_and(|fetch_metadata| !fetch_metadata.metadata().status.in_range(200..300));
+
         self.image_cache.notify_pending_response(
             self.id,
-            FetchResponseMsg::ProcessResponse(request_id, metadata.clone()),
+            FetchResponseMsg::ProcessResponse(request_id, metadata),
         );
 
-        let metadata: Option<Metadata> = metadata.ok().map(Into::into);
-
-        let status_is_ok = metadata
-            .as_ref()
-            .is_none_or(|m| m.status.in_range(200..300));
-
-        if !status_is_ok {
+        if status_is_bad {
             self.cancelled = true;
             self.fetch_controller.abort();
         }
     }
 
-    fn process_response_chunk(&mut self, _: &mut JSContext, request_id: RequestId, payload: Bytes) {
+    fn process_response_chunk(
+        &mut self,
+        _: &mut JSContext,
+        _: &GlobalScope,
+        request_id: RequestId,
+        payload: Bytes,
+    ) {
         if self.cancelled {
             // An error was received previously, skip processing the payload.
             return;
@@ -531,6 +535,7 @@ impl FetchResponseListener for PosterFrameFetchContext {
     fn process_response_eof(
         self,
         cx: &mut JSContext,
+        global: &GlobalScope,
         request_id: RequestId,
         response: Result<(), NetworkError>,
         timing: ResourceFetchTiming,
@@ -539,16 +544,16 @@ impl FetchResponseListener for PosterFrameFetchContext {
             self.id,
             FetchResponseMsg::ProcessResponseEOF(request_id, response.clone(), timing.clone()),
         );
-        network_listener::submit_timing(cx, &self, &response, &timing);
+        network_listener::submit_timing(cx, global, &self, &response, &timing);
     }
 
     fn process_csp_violations(
         &mut self,
         cx: &mut JSContext,
+        global: &GlobalScope,
         _request_id: RequestId,
         violations: Vec<Violation>,
     ) {
-        let global = &self.resource_timing_global();
         global.report_csp_violations(cx, violations, None, None);
     }
 
@@ -562,18 +567,9 @@ impl FetchResponseListener for PosterFrameFetchContext {
 
 impl ResourceTimingListener for PosterFrameFetchContext {
     fn resource_timing_information(&self) -> (InitiatorType, ServoUrl) {
-        let initiator_type = InitiatorType::LocalName(
-            self.elem
-                .root()
-                .upcast::<Element>()
-                .local_name()
-                .to_string(),
-        );
+        let initiator_type =
+            InitiatorType::LocalName(self.elem.root().upcast::<Element>().local_name().clone());
         (initiator_type, self.url.clone())
-    }
-
-    fn resource_timing_global(&self) -> DomRoot<GlobalScope> {
-        self.elem.root().owner_document().global()
     }
 }
 
@@ -598,7 +594,6 @@ impl PosterFrameFetchContext {
 }
 
 impl LayoutDom<'_, HTMLVideoElement> {
-    #[expect(unsafe_code)]
     pub(crate) fn data(self) -> HTMLMediaData {
         let video = self.unsafe_get();
 
@@ -616,12 +611,10 @@ impl LayoutDom<'_, HTMLVideoElement> {
         HTMLMediaData {
             current_frame,
             metadata,
-            poster_url: unsafe {
-                video
-                    .poster_url
-                    .borrow_for_layout()
-                    .clone()
-                    .map(|url| url.url())
+            poster_or_src_url: if video.htmlmediaelement.show_poster() {
+                video.poster_url.borrow().as_ref().map(|url| url.url())
+            } else {
+                video.htmlmediaelement.current_src_url()
             },
         }
     }

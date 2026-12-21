@@ -16,6 +16,7 @@ use bitflags::bitflags;
 use embedder_traits::{
     EmbedderMsg, ScriptToEmbedderChan, Theme, UntrustedNodeAddress, ViewportDetails,
 };
+use encoding_rs::ISO_8859_8;
 use euclid::{Point2D, Rect, Scale, Size2D};
 use fonts::{FontContext, FontContextWebFontMethods};
 use fonts_traits::{StylesheetWebFontLoadFinishedCallback, WebFontSetDifference};
@@ -41,6 +42,7 @@ use profile_traits::time::{
 };
 use profile_traits::{path, time_profile};
 use rustc_hash::FxHashMap;
+use script::HTML_INPUT_TYPE_SUBMIT_DEFAULT_VALUE;
 use script::layout_dom::{
     ServoDangerousStyleDocument, ServoDangerousStyleElement, ServoLayoutElement, ServoLayoutNode,
 };
@@ -57,7 +59,7 @@ use style::context::{
     QuirksMode, RegisteredSpeculativePainter, RegisteredSpeculativePainters, SharedStyleContext,
 };
 use style::device::Device;
-use style::device::servo::FontMetricsProvider;
+use style::device::servo::{FontMetricsProvider, MediaData};
 use style::dom::{OpaqueNode, ShowSubtreeDataAndPrimaryValues, TDocument, TElement, TNode};
 use style::font_metrics::FontMetrics;
 use style::global_style_data::GLOBAL_STYLE_DATA;
@@ -66,7 +68,9 @@ use style::invalidation::stylesheets::StylesheetInvalidationSet;
 use style::media_queries::{MediaList, MediaType};
 use style::properties::style_structs::Font;
 use style::properties::{ComputedValues, LonghandId, NonCustomPropertyId, PropertyId, ShorthandId};
-use style::queries::values::PrefersColorScheme;
+use style::queries::values::{
+    PrefersColorScheme, PrefersContrast, PrefersReducedMotion, PrefersReducedTransparency,
+};
 use style::selector_parser::{PseudoElement, SnapshotMap};
 use style::servo::media_features::PointerCapabilities;
 use style::shared_lock::{SharedRwLock, StylesheetGuards};
@@ -82,11 +86,13 @@ use style_traits::{CSSPixel, SpeculativePainter};
 use stylo_atoms::Atom;
 use url::Url;
 use webrender_api::ExternalScrollId;
-use webrender_api::units::{DevicePixel, LayoutVector2D};
+use webrender_api::units::{DevicePixel, LayoutRect, LayoutVector2D};
 
 use crate::accessibility::{AccessibilityContext, AccessibilityDamageMap, AccessibilityTree};
 use crate::context::{CachedImageOrError, ImageResolver, LayoutContext};
-use crate::display_list::{DisplayListBuilder, HitTest, PaintTimingHandler, StackingContextTree};
+use crate::display_list::{
+    DisplayListBuilder, HitTest, PaintTimingHandler, StackingContextTree, TopLayerContents,
+};
 use crate::dom::NodeExt;
 use crate::query::{
     BoxAreaInclusion, find_character_offset_in_fragment_descendants, get_the_text_steps,
@@ -123,6 +129,9 @@ static PRESENTATIONAL_HINTS_CSS: &[u8] = include_bytes!("./stylesheets/presentat
 
 /// A CSS file to style the quirks mode.
 static QUIRKS_MODE_CSS: &[u8] = include_bytes!("./stylesheets/quirks-mode.css");
+
+/// A CSS file to style documents that use the ISO-8859-8 encoding.
+static ISO_8859_8_CSS: &[u8] = include_bytes!("./stylesheets/iso-8859-8.css");
 
 /// Information needed by layout.
 pub struct LayoutThread {
@@ -218,6 +227,11 @@ pub struct LayoutThread {
     ///
     /// If this changed, then we need to create a new display list.
     previously_highlighted_dom_node: Cell<Option<OpaqueNode>>,
+
+    /// The nodes in the top layer, in painting order, as of the latest reflow.
+    ///
+    /// If this changed, then we need to create a new stacking context tree and display list.
+    top_layer: RefCell<Vec<OpaqueNode>>,
 
     /// Handler for all Paint Timings
     paint_timing_handler: RefCell<Option<PaintTimingHandler>>,
@@ -390,7 +404,7 @@ impl Layout for LayoutThread {
 
     /// Return the resolved values of this node's padding rect.
     #[servo_tracing::instrument(skip_all)]
-    fn query_padding(&self, node: TrustedNodeAddress) -> Option<PhysicalSides> {
+    fn query_padding(&self, node: TrustedNodeAddress) -> Option<PhysicalSides<Au>> {
         with_layout_state(|| {
             // If we have not built a fragment tree yet, there is no way we have layout information for
             // this query, which can be run without forcing a layout (for IntersectionObserver).
@@ -503,8 +517,14 @@ impl Layout for LayoutThread {
     ) -> Option<ScrollContainerResponse> {
         with_layout_state(|| {
             let node = unsafe { node.as_ref().map(|node| ServoLayoutNode::new(node)) };
-            let viewport_overflow = self.box_tree.borrow().as_ref()?.viewport_overflow;
-            process_scroll_container_query(node, flags, viewport_overflow)
+            let box_tree = self.box_tree.borrow();
+            let box_tree = box_tree.as_ref()?;
+            process_scroll_container_query(
+                node,
+                flags,
+                box_tree.viewport_overflow,
+                box_tree.writing_mode(),
+            )
         })
     }
 
@@ -535,7 +555,18 @@ impl Layout for LayoutThread {
                 TraversalFlags::empty(),
             );
 
-            process_resolved_style_request(self, &shared_style_context, node, &pseudo, &property_id)
+            let fragment_tree = self.fragment_tree.borrow();
+            let initial_containing_block = fragment_tree
+                .as_ref()
+                .map(|fragment_tree| &fragment_tree.initial_containing_block);
+
+            process_resolved_style_request(
+                &shared_style_context,
+                initial_containing_block,
+                node,
+                &pseudo,
+                &property_id,
+            )
         })
     }
 
@@ -851,16 +882,24 @@ impl LayoutThread {
         // The device pixel ratio is incorrect (it does not have the hidpi value),
         // but it will be set correctly when the initial reflow takes place.
         let device = Device::new(
-            MediaType::screen(),
-            QuirksMode::NoQuirks,
-            config.viewport_details.size,
-            config.viewport_details.device_size.cast_unit(),
-            Scale::new(config.viewport_details.hidpi_scale_factor.get()),
-            Box::new(LayoutFontMetricsProvider(config.font_context.clone())),
             ComputedValues::initial_values_with_font_override(font),
-            config.theme.into(),
-            PointerCapabilities::default(),
-            PointerCapabilities::default(),
+            Box::new(LayoutFontMetricsProvider(config.font_context.clone())),
+            Box::from(HTML_INPUT_TYPE_SUBMIT_DEFAULT_VALUE),
+            config.document_random_hasher_key,
+            MediaData {
+                media_type: MediaType::screen(),
+                quirks_mode: QuirksMode::NoQuirks,
+                viewport_size: config.viewport_details.size,
+                device_size: config.viewport_details.device_size.cast_unit(),
+                device_pixel_ratio: Scale::new(config.viewport_details.hidpi_scale_factor.get()),
+                prefers_color_scheme: config.theme.into(),
+                primary_pointer_capabilities: PointerCapabilities::default(),
+                all_pointer_capabilities: PointerCapabilities::default(),
+                // TODO: Obtain these from the embedder via a delegate or preferences.
+                prefers_contrast: PrefersContrast::NoPreference,
+                prefers_reduced_motion: PrefersReducedMotion::NoPreference,
+                prefers_reduced_transparency: PrefersReducedTransparency::NoPreference,
+            },
         );
 
         let locked_script_channel = Mutex::new(config.script_chan.clone());
@@ -896,6 +935,7 @@ impl LayoutThread {
             resolved_images_cache: Default::default(),
             debug: opts::get().debug.clone(),
             previously_highlighted_dom_node: Cell::new(None),
+            top_layer: Default::default(),
             paint_timing_handler: Default::default(),
             pending_container_timing_records: Default::default(),
             user_stylesheets: config.user_stylesheets,
@@ -1074,7 +1114,10 @@ impl LayoutThread {
     /// The high-level routine that performs layout.
     #[servo_tracing::instrument(
         skip_all,
-        fields(goal = tracing::field::debug(&reflow_request.reflow_goal))
+        fields(
+            goal = tracing::field::debug(&reflow_request.reflow_goal),
+            webview_id = tracing::field::display(self.webview_id),
+        )
     )]
     fn handle_reflow(&mut self, mut reflow_request: ReflowRequest) -> Option<ReflowResult> {
         self.maybe_print_reflow_event(&reflow_request);
@@ -1202,6 +1245,13 @@ impl LayoutThread {
                     ua_stylesheets.html_mode_stylesheet.clone(),
                     guards.ua_or_user,
                 );
+
+                if document.encoding() == ISO_8859_8 {
+                    self.stylist.append_stylesheet(
+                        ua_stylesheets.iso_8859_8_stylesheet.clone(),
+                        guards.ua_or_user,
+                    );
+                }
             }
 
             for user_stylesheet in self.user_stylesheets.iter() {
@@ -1303,6 +1353,14 @@ impl LayoutThread {
             // Need to manually force layout to build a new display list regardless of whether the box tree
             // changed or not.
             self.need_new_display_list.set(true);
+        }
+
+        if *self.top_layer.borrow() != reflow_request.new_top_layer {
+            self.need_new_stacking_context_tree.set(true);
+            self.need_new_display_list.set(true);
+            self.top_layer
+                .borrow_mut()
+                .clone_from(&reflow_request.new_top_layer);
         }
 
         let layout_context = LayoutContext {
@@ -1528,6 +1586,7 @@ impl LayoutThread {
             fragment_tree,
             viewport_details,
             self.id.into(),
+            TopLayerContents::new(&self.top_layer.borrow()),
             !self.have_ever_generated_display_list.get(),
             &self.debug,
         );
@@ -1737,7 +1796,7 @@ impl LayoutThread {
         // Send empty display list.
         let paint_info = PaintDisplayListInfo::new(
             reflow_request.viewport_details,
-            Size2D::zero(),
+            LayoutRect::zero(),
             self.id.into(),
             reflow_request.epoch,
             AxesScrollSensitivity {
@@ -1767,8 +1826,8 @@ impl LayoutThread {
         }
         let fragment_tree = self.fragment_tree.borrow();
         fragment_tree.as_ref().expect("missing fragment tree").find(
-            |fragment, _level, containing_block| {
-                fragment.set_containing_block(containing_block);
+            |fragment, _level, content_rect| {
+                fragment.set_cumulative_content_rect(content_rect);
                 None::<()>
             },
         );
@@ -1840,10 +1899,14 @@ fn get_ua_stylesheets(shared_lock: &SharedRwLock) -> Rc<UserAgentStylesheets> {
                 let quirks_mode_stylesheet =
                     parse_ua_stylesheet(shared_lock, "quirks-mode.css", QUIRKS_MODE_CSS);
 
+                let iso_8859_8_stylesheet =
+                    parse_ua_stylesheet(shared_lock, "iso-8859-8.css", ISO_8859_8_CSS);
+
                 Rc::new(UserAgentStylesheets {
                     user_agent_stylesheets,
                     html_mode_stylesheet,
                     quirks_mode_stylesheet,
+                    iso_8859_8_stylesheet,
                 })
             })
             .clone()
@@ -1858,6 +1921,8 @@ pub struct UserAgentStylesheets {
     pub html_mode_stylesheet: DocumentStyleSheet,
     /// The quirks mode stylesheet.
     pub quirks_mode_stylesheet: DocumentStyleSheet,
+    /// The user agent stylesheet for documents that use the ISO-8859-8 encoding.
+    pub iso_8859_8_stylesheet: DocumentStyleSheet,
 }
 
 struct RegisteredPainterImpl {

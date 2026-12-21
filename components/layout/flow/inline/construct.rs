@@ -451,6 +451,9 @@ impl InlineFormattingContextBuilder {
                             Self::is_document_white_space(character) && character != '\n'
                         },
                         WhiteSpaceCollapse::Preserve | WhiteSpaceCollapse::BreakSpaces => false,
+                        // preserve-spaces is pref-gated (layout.css.white-space-collapse.preserve-spaces.enabled)
+                        // which Servo does not enable, so it is never parsed.
+                        WhiteSpaceCollapse::PreserveSpaces => unreachable!(),
                     };
 
                 new_text.push(character)
@@ -490,8 +493,8 @@ impl InlineFormattingContextBuilder {
                 character_range_in_ifc_text: new_character_range,
                 original_offset: original_size_before,
                 selection: AtomicRefCell::new(selection),
-                paints_caret: info.node.text_node_paints_caret(),
                 needs_caret_placeholder,
+                paints_caret: info.node.text_node_paints_caret().into(),
                 offset_map: self.offset_map.clone(),
             }
             .into(),

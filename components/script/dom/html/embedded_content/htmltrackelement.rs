@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::Cell;
+use std::rc::Rc;
 
 use bytes::Bytes;
 use content_security_policy::Destination;
@@ -10,6 +11,7 @@ use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix, local_name};
 use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
+use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::fetch::fetch_controller::FetchController;
 use net_traits::request::RequestId;
 use net_traits::{FetchMetadata, NetworkError, ResourceFetchTiming};
@@ -46,10 +48,11 @@ use crate::dom::virtualmethods::VirtualMethods;
 use crate::dom::webvtt::vttcue::VTTCue;
 use crate::dom::{AttributeMutation, cors_setting_for_element};
 use crate::event_loop::script_thread::ScriptThread;
-use crate::fetch::fetch::{RequestWithGlobalScope, create_a_potential_cors_request};
+use crate::fetch::fetch::{RequestWithGlobalScope, create_a_potential_cors_request_with_claim};
 use crate::fetch::network_listener::{self, FetchResponseListener, ResourceTimingListener};
 use crate::realms::enter_auto_realm;
 use crate::runtime::job_queue::MicrotaskRunnable;
+use crate::url::ensure_blob_referenced_by_url_is_kept_alive;
 
 #[derive(Clone, Copy, Default, JSTraceable, MallocSizeOf, PartialEq)]
 #[repr(u16)]
@@ -75,7 +78,7 @@ pub(crate) struct HTMLTrackElement {
     track: Dom<TextTrack>,
     /// <https://html.spec.whatwg.org/multipage/#track-url>
     #[no_trace]
-    track_url: DomRefCell<Option<ServoUrl>>,
+    track_url: DomRefCell<Option<UrlWithBlobClaim>>,
     /// The track_url used for the last load that was successful.
     #[no_trace]
     last_successful_load: DomRefCell<Option<ServoUrl>>,
@@ -131,9 +134,9 @@ impl HTMLTrackElement {
             Default::default(),
             None,
         );
-        let track_element = Node::reflect_node_with_proto(
+        let track_element = Node::reflect_weak_referenceable_node_with_proto(
             cx,
-            Box::new(HTMLTrackElement::new_inherited(
+            Rc::new(HTMLTrackElement::new_inherited(
                 local_name, prefix, document, &track,
             )),
             document,
@@ -334,7 +337,12 @@ impl VirtualMethods for HTMLTrackElement {
                     // Step 4. Set the element's track URL to trackURL if it is not failure;
                     // otherwise to the empty string.
                     *self.track_url.borrow_mut() = if !value.is_empty() {
-                        self.owner_document().encoding_parse_a_url(value).ok()
+                        self.owner_document()
+                            .encoding_parse_a_url(value)
+                            .ok()
+                            .map(|url| {
+                                ensure_blob_referenced_by_url_is_kept_alive(&self.global(), url)
+                            })
                     } else {
                         None
                     };
@@ -409,9 +417,8 @@ impl VirtualMethods for HTMLTrackElement {
             super_type.moving_steps(cx, context);
         }
 
-        if let Some(parent) = context
-            .old_parent
-            .and_then(|node| node.downcast::<HTMLMediaElement>())
+        if context.is_subtree_root &&
+            let Some(parent) = context.old_ancestor.downcast::<HTMLMediaElement>()
         {
             // https://html.spec.whatwg.org/multipage/#sourcing-out-of-band-text-tracks
             // > When a track element's parent element changes and the old parent was a media element,
@@ -470,7 +477,8 @@ impl MicrotaskRunnable for TrackElementMicrotask {
                 // Not specced, but required for browser compatibility:
                 // https://github.com/whatwg/html/issues/12796
                 if element.readiness_state.get() == TextTrackReadinessState::Loaded &&
-                    *element.track_url.borrow() == *element.last_successful_load.borrow()
+                    element.track_url.borrow().as_deref() ==
+                        element.last_successful_load.borrow().as_ref()
                 {
                     element.is_running_processing_model_algorithm.set(false);
                     return;
@@ -502,7 +510,7 @@ impl MicrotaskRunnable for TrackElementMicrotask {
                     // "track", and corsAttributeState, and with the same-origin fallback flag set.
                     let global = element.global();
                     let document = element.owner_document();
-                    let request = create_a_potential_cors_request(
+                    let request = create_a_potential_cors_request_with_claim(
                         Some(document.webview_id()),
                         url.clone(),
                         Destination::Track,
@@ -520,7 +528,7 @@ impl MicrotaskRunnable for TrackElementMicrotask {
                     // Step 10.4. Fetch request.
                     let listener = HTMLTrackElementFetchListener {
                         element: Trusted::new(element),
-                        url,
+                        url: url.url(),
                         payload: vec![],
                     };
                     element.cancel_ongoing_request();
@@ -584,23 +592,30 @@ impl HTMLTrackElementFetchListener {
             .track_url
             .borrow()
             .as_ref()
-            .is_none_or(|url| url != &self.url)
+            .is_none_or(|url| **url != self.url)
     }
 }
 
 impl FetchResponseListener for HTMLTrackElementFetchListener {
-    fn process_request_body(&mut self, _: RequestId) {}
+    fn process_request_body(&mut self, _: &GlobalScope, _: RequestId) {}
 
     fn process_response(
         &mut self,
         _: &mut JSContext,
+        _: &GlobalScope,
         _: RequestId,
         _: Result<FetchMetadata, NetworkError>,
     ) {
     }
 
     /// Step 10.4 of <https://html.spec.whatwg.org/multipage/#start-the-track-processing-model>
-    fn process_response_chunk(&mut self, _: &mut JSContext, _: RequestId, payload: Bytes) {
+    fn process_response_chunk(
+        &mut self,
+        _: &mut JSContext,
+        _: &GlobalScope,
+        _: RequestId,
+        payload: Bytes,
+    ) {
         // > If, while fetching is ongoing, either:
         //     > the track URL changes so that it is no longer equal to URL,
         //       > while the text track mode is set to hidden or showing; or
@@ -628,6 +643,7 @@ impl FetchResponseListener for HTMLTrackElementFetchListener {
     fn process_response_eof(
         self,
         cx: &mut JSContext,
+        global: &GlobalScope,
         _: RequestId,
         status: Result<(), NetworkError>,
         timing: ResourceFetchTiming,
@@ -687,16 +703,16 @@ impl FetchResponseListener for HTMLTrackElementFetchListener {
         }
         *element.controller.borrow_mut() = None;
         element.is_running_processing_model_algorithm.set(false);
-        network_listener::submit_timing(cx, &self, &status, &timing);
+        network_listener::submit_timing(cx, global, &self, &status, &timing);
     }
 
     fn process_csp_violations(
         &mut self,
         cx: &mut JSContext,
+        global: &GlobalScope,
         _: RequestId,
         violations: Vec<Violation>,
     ) {
-        let global = &self.resource_timing_global();
         global.report_csp_violations(cx, violations, None, None);
     }
 
@@ -709,9 +725,5 @@ impl ResourceTimingListener for HTMLTrackElementFetchListener {
     /// Step 10.3. of <https://html.spec.whatwg.org/multipage/#start-the-track-processing-model>
     fn resource_timing_information(&self) -> (InitiatorType, ServoUrl) {
         (InitiatorType::Track, self.url.clone())
-    }
-
-    fn resource_timing_global(&self) -> DomRoot<GlobalScope> {
-        self.element.root().owner_document().global()
     }
 }

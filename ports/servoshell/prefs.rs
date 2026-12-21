@@ -33,6 +33,7 @@ use crate::VERSION;
 /// [experimental features documentation](https://book.servo.org/design-documentation/experimental-features.html).
 pub(crate) static EXPERIMENTAL_PREFS: &[&str] = &[
     "dom_async_clipboard_enabled",
+    "dom_entries_api_enabled",
     "dom_exec_command_enabled",
     "dom_fontface_enabled",
     "dom_indexeddb_enabled",
@@ -45,10 +46,13 @@ pub(crate) static EXPERIMENTAL_PREFS: &[&str] = &[
     "dom_storage_manager_api_enabled",
     "dom_webgl2_enabled",
     "dom_webgpu_enabled",
+    "layout_css_aspect_ratio_enabled",
+    "layout_css_backdrop_filter_enabled",
+    "layout_css_columns_enabled",
+    "layout_css_container_queries_enabled",
     "layout_css_ellipse_corners_enabled",
-    "layout_columns_enabled",
-    "layout_container_queries_enabled",
-    "layout_variable_fonts_enabled",
+    "layout_css_font_variations_enabled",
+    "layout_css_writing_mode_enabled",
 ];
 
 #[cfg_attr(any(target_os = "android", target_env = "ohos"), expect(dead_code))]
@@ -204,6 +208,8 @@ fn get_preferences(prefs_files: &[PathBuf], config_dir: &Option<PathBuf>) -> Pre
     for pref_file_path in prefs_files.iter() {
         apply_preferences(&mut preferences, read_prefs_file(pref_file_path))
     }
+
+    preferences.embedder_name = "servoshell".into();
 
     preferences
 }
@@ -406,7 +412,7 @@ struct CmdArgs {
     ///  A comma-separated string of debug options. Pass help to show available options.
     #[bpaf(
         short('Z'),
-        argument("layout_flexbox_balance=true,dom_async_clipboard_enabled"),
+        argument("style-tree,flow-tree"),
         long,
         map(map_debug_options),
         fallback(vec![])
@@ -456,7 +462,7 @@ struct CmdArgs {
 
     /// Number of threads to use for layout.
     #[bpaf(short('y'), long, argument("1"))]
-    layout_threads: Option<i64>,
+    layout_threads: Option<u64>,
 
     ///
     ///  Directory root with unminified scripts.
@@ -873,7 +879,7 @@ fn test_invalid_prefs_from_command_line_panics() {
 #[test]
 fn test_create_prefs_map() {
     let json_str = "{
-        \"layout.writing-mode.enabled\": true,
+        \"layout.css.writing-mode.enabled\": true,
         \"network.mime.sniff\": false,
         \"shell.homepage\": \"https://servo.org\"
     }";

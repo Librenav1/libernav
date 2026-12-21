@@ -23,5 +23,6 @@ pub(crate) mod settings;
 mod surface;
 pub(crate) mod theme;
 mod tracing;
+mod webview_widget;
 #[cfg(feature = "webxr")]
 mod webxr;

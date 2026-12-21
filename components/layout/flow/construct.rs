@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use layout_api::LayoutNode;
+use layout_api::{LayoutNode, TextAreaSize};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use servo_arc::Arc;
 use style::properties::ComputedValues;
@@ -33,7 +33,7 @@ use crate::fragment_tree::FragmentFlags;
 use crate::layout_box_base::LayoutBoxBase;
 use crate::positioned::AbsolutelyPositionedBox;
 use crate::style_ext::{ComputedValuesExt, DisplayGeneratingBox, DisplayInside, DisplayOutside};
-use crate::table::{AnonymousTableContent, Table};
+use crate::table::{AnonymousTableContent, AnonymousTableContentElement, Table};
 
 impl BlockFormattingContext {
     pub(crate) fn construct(
@@ -42,21 +42,26 @@ impl BlockFormattingContext {
         contents: NonReplacedContents,
         propagated_data: PropagatedBoxTreeData,
         is_list_item: bool,
+        is_table_cell: bool,
     ) -> Self {
-        Self::from_block_container(BlockContainer::construct(
-            context,
-            info,
-            contents,
-            propagated_data,
-            is_list_item,
-        ))
+        Self::from_block_container(
+            BlockContainer::construct(context, info, contents, propagated_data, is_list_item),
+            is_table_cell,
+            info.node.textarea_size(),
+        )
     }
 
-    pub(crate) fn from_block_container(contents: BlockContainer) -> Self {
+    pub(crate) fn from_block_container(
+        contents: BlockContainer,
+        is_table_cell: bool,
+        textarea_size: Option<TextAreaSize>,
+    ) -> Self {
         let contains_floats = contents.contains_floats();
         Self {
             contents,
             contains_floats,
+            is_table_cell,
+            textarea_size,
         }
     }
 }
@@ -332,7 +337,7 @@ impl<'dom, 'style> BlockContainerBuilder<'dom, 'style> {
         let inline_table = self.currently_processing_inline_box();
 
         let mut contents: Vec<AnonymousTableContent<'dom>> =
-            self.anonymous_table_content.drain(..).collect();
+            std::mem::take(&mut self.anonymous_table_content);
         let last_element_index = contents
             .iter()
             .rposition(|content| matches!(content, AnonymousTableContent::Element { .. }))
@@ -425,12 +430,14 @@ impl<'dom> TraversalHandler<'dom> for BlockContainerBuilder<'dom, '_> {
             },
             DisplayGeneratingBox::LayoutInternal(_) => {
                 self.anonymous_table_content
-                    .push(AnonymousTableContent::Element {
-                        info: info.clone(),
-                        display,
-                        contents,
-                        box_slot,
-                    });
+                    .push(AnonymousTableContent::Element(Box::new(
+                        AnonymousTableContentElement {
+                            info: info.clone(),
+                            display,
+                            contents,
+                            box_slot,
+                        },
+                    )));
             },
         }
     }
@@ -814,6 +821,8 @@ impl BlockLevelJob<'_> {
                 let block_formatting_context = BlockFormattingContext {
                     contents: block_container,
                     contains_floats: false,
+                    is_table_cell: false,
+                    textarea_size: None,
                 };
                 ArcRefCell::new(BlockLevelBox::OutsideMarker(OutsideMarker {
                     context: IndependentFormattingContext::new(

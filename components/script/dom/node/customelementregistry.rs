@@ -17,11 +17,13 @@ use js::glue::UnwrapObjectStatic;
 use js::jsapi::{HandleValueArray, Heap, IsCallable, IsConstructor, JSObject};
 use js::jsval::{BooleanValue, JSVal, NullValue, ObjectValue, UndefinedValue};
 use js::realm::{AutoRealm, CurrentRealm};
-use js::rust::wrappers2::{Construct1, JS_GetProperty, SameValue};
+use js::rust::wrappers2::{Construct1, SameValue};
 use js::rust::{HandleObject, MutableHandleValue};
 use rustc_hash::{FxBuildHasher, FxHashSet};
 use script_bindings::callback::HasCallbackHolder;
 use script_bindings::cell::DomRefCell;
+use script_bindings::domstring::TracedDOMString;
+use script_bindings::js::JS_GetProperty;
 use script_bindings::reflector::{DomObject, Reflector, reflect_dom_object_with_proto};
 use script_bindings::settings_stack::{run_a_callback, run_a_script};
 use style::attr::AttrValue;
@@ -221,25 +223,22 @@ impl CustomElementRegistry {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-customelementregistry-define>
     /// Steps 10.1, 10.2
-    #[expect(unsafe_code)]
     fn check_prototype(
         &self,
         cx: &mut JSContext,
         constructor: HandleObject,
         mut prototype: MutableHandleValue,
     ) -> ErrorResult {
-        unsafe {
-            // Step 10.1
-            if !JS_GetProperty(cx, constructor, c"prototype".as_ptr(), prototype.reborrow()) {
-                return Err(Error::JSFailed);
-            }
+        // Step 10.1
+        if !JS_GetProperty(cx, constructor, c"prototype", prototype.reborrow()) {
+            return Err(Error::JSFailed);
+        }
 
-            // Step 10.2
-            if !prototype.is_object() {
-                return Err(Error::Type(
-                    c"constructor.prototype is not an object".to_owned(),
-                ));
-            }
+        // Step 10.2
+        if !prototype.is_object() {
+            return Err(Error::Type(
+                c"constructor.prototype is not an object".to_owned(),
+            ));
         }
         Ok(())
     }
@@ -269,8 +268,7 @@ impl CustomElementRegistry {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-customelementregistry-define>
     /// Step 14.13: Add form associated callbacks to LifecycleCallbacks
-    #[expect(unsafe_code)]
-    unsafe fn add_form_associated_callbacks(
+    fn add_form_associated_callbacks(
         &self,
         cx: &mut JSContext,
         prototype: HandleObject,
@@ -348,7 +346,7 @@ fn get_callback(
     rooted!(&in(cx) let mut callback = UndefinedValue());
     unsafe {
         // Step 10.4.1
-        if !JS_GetProperty(cx, prototype, name.as_ptr(), callback.handle_mut()) {
+        if !JS_GetProperty(cx, prototype, name, callback.handle_mut()) {
             return Err(Error::JSFailed);
         }
 
@@ -509,16 +507,20 @@ impl CustomElementRegistryMethods<crate::DomTypeHolder> for CustomElementRegistr
 
         // Step 14.5: Handle the case where with `attributeChangedCallback` on `lifecycleCallbacks`
         // is not null.
-        let observed_attributes: Vec<DOMString> = if callbacks.attribute_changed_callback.is_some()
+        let observed_attributes: Vec<LocalName> = if callbacks.attribute_changed_callback.is_some()
         {
             let mut realm = AutoRealm::new_from_handle(cx, constructor.handle());
-            match get_property(
+            match get_property::<Vec<DOMString>>(
                 &mut realm,
                 constructor.handle(),
                 c"observedAttributes",
                 StringificationBehavior::Default,
             ) {
-                Ok(attributes) => attributes.unwrap_or_default(),
+                Ok(attributes) => attributes
+                    .unwrap_or_default()
+                    .iter()
+                    .map(LocalName::from)
+                    .collect(),
                 Err(error) => {
                     self.element_definition_is_running.set(false);
                     return Err(error);
@@ -566,15 +568,13 @@ impl CustomElementRegistryMethods<crate::DomTypeHolder> for CustomElementRegistr
         // Steps 14.13: Add the `formAssociated` callbacks.
         if form_associated {
             let mut realm = AutoRealm::new_from_handle(cx, proto_object.handle());
-            unsafe {
-                if let Err(error) = self.add_form_associated_callbacks(
-                    &mut realm,
-                    proto_object.handle(),
-                    &mut callbacks,
-                ) {
-                    self.element_definition_is_running.set(false);
-                    return Err(error);
-                }
+            if let Err(error) = self.add_form_associated_callbacks(
+                &mut realm,
+                proto_object.handle(),
+                &mut callbacks,
+            ) {
+                self.element_definition_is_running.set(false);
+                return Err(error);
             }
         }
 
@@ -598,7 +598,7 @@ impl CustomElementRegistryMethods<crate::DomTypeHolder> for CustomElementRegistr
 
         // Step 16: Append definition to this's custom element definition set.
         self.definitions
-            .borrow_mut()
+            .safe_borrow_mut(cx.no_gc())
             .insert(name.clone(), definition.clone());
 
         // Step 17: If this's is scoped is true, then for each document of
@@ -631,7 +631,7 @@ impl CustomElementRegistryMethods<crate::DomTypeHolder> for CustomElementRegistr
         // Step 19.2: Remove this's when-defined promise map[name].
         let promise = self
             .when_defined
-            .borrow_mut()
+            .safe_borrow_mut(cx.no_gc())
             .remove(&name)
             .map(|promise| promise.root(cx));
         if let Some(promise) = promise {
@@ -660,7 +660,7 @@ impl CustomElementRegistryMethods<crate::DomTypeHolder> for CustomElementRegistr
             .0
             .values()
             .find(|definition| definition.constructor.callback() == constructor.callback())
-            .map(|definition| DOMString::from(definition.name.to_string()))
+            .map(|definition| TracedDOMString::from(definition.name.clone()).root())
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-customelementregistry-whendefined>
@@ -699,7 +699,7 @@ impl CustomElementRegistryMethods<crate::DomTypeHolder> for CustomElementRegistr
         existing_promise.unwrap_or_else(|| {
             let promise = Promise::new_in_realm(realm);
             self.when_defined
-                .borrow_mut()
+                .safe_borrow_mut(realm.no_gc())
                 .insert(name, promise.to_traced());
             promise
         })
@@ -782,7 +782,7 @@ impl CustomElementRegistryMethods<crate::DomTypeHolder> for CustomElementRegistr
                 if self.is_scoped.get() {
                     let document = element.upcast::<Node>().owner_doc();
                     self.scoped_document_set
-                        .borrow_mut()
+                        .safe_borrow_mut(cx.no_gc())
                         .insert(Dom::from_ref(&document));
                 }
             // Step 4.3. If inclusiveDescendant's custom element registry is not this, then continue.
@@ -861,8 +861,9 @@ impl From<RootedLifecycleCallbacks> for LifecycleCallbacks {
 }
 
 #[derive(Clone, JSTraceable, MallocSizeOf)]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 pub(crate) enum ConstructionStackEntry {
-    Element(DomRoot<Element>),
+    Element(Dom<Element>),
     AlreadyConstructedMarker,
 }
 
@@ -886,7 +887,8 @@ pub(crate) struct CustomElementDefinition {
     pub(crate) constructor: TracedCallback<CustomElementConstructor>,
 
     /// <https://html.spec.whatwg.org/multipage/#concept-custom-element-definition-observed-attributes>
-    pub(crate) observed_attributes: Vec<DOMString>,
+    #[no_trace]
+    pub(crate) observed_attributes: Vec<LocalName>,
 
     /// <https://html.spec.whatwg.org/multipage/#concept-custom-element-definition-lifecycle-callbacks>
     pub(crate) callbacks: LifecycleCallbacks,
@@ -910,7 +912,7 @@ impl CustomElementDefinition {
         name: LocalName,
         local_name: LocalName,
         constructor: RootedCallback<CustomElementConstructor>,
-        observed_attributes: Vec<DOMString>,
+        observed_attributes: Vec<LocalName>,
         callbacks: RootedLifecycleCallbacks,
         form_associated: bool,
         disable_internals: bool,
@@ -1066,14 +1068,17 @@ pub(crate) fn upgrade_element(
     // Step 6. Add element to the end of definition's construction stack.
     definition
         .construction_stack
-        .borrow_mut()
-        .push(ConstructionStackEntry::Element(DomRoot::from_ref(element)));
+        .safe_borrow_mut(cx.no_gc())
+        .push(ConstructionStackEntry::Element(Dom::from_ref(element)));
 
     // Steps 7-8, successful case
     let result = run_upgrade_constructor(cx, &definition, element);
 
     // "regardless of whether the above steps threw an exception" step
-    definition.construction_stack.borrow_mut().pop();
+    definition
+        .construction_stack
+        .safe_borrow_mut(cx.no_gc())
+        .pop();
 
     // Step 8 exception handling
     if let Err(error) = result {
@@ -1112,26 +1117,13 @@ pub(crate) fn upgrade_element(
             // and we don't need two reactions.
         }
 
-        // Either enabled_state or disabled_state needs to be set,
-        // and the possibility of a disabled fieldset ancestor needs
-        // to be accounted for. (In the spec, being disabled is
-        // a fact that's true or false about a node at a given time,
-        // not a flag that belongs to the node and is updated,
-        // so it doesn't describe this check as an action.)
-        element.check_disabled_attribute();
-        element.check_ancestors_disabled_state_for_form_control(cx.no_gc());
-        element.update_read_write_state_from_readonly_attribute();
+        element.update_read_write_state_from_readonly_attribute(cx.no_gc());
 
         // Step 9.2: If element is disabled, then enqueue a custom element callback reaction
         // with element.
-        if element.disabled_state() {
-            custom_element_reaction_stack.enqueue_callback_reaction(
-                cx,
-                element,
-                CallbackReaction::FormDisabled(true),
-                Some(definition),
-            )
-        }
+        //
+        // The element couldn't have been disabled before, so if it is now, this will enqueue the reaction.
+        element.invalidate_disabled_state(cx);
     }
 
     // Step 10
@@ -1224,7 +1216,9 @@ pub(crate) fn try_upgrade_element(cx: &JSContext, element: &Element) {
         {
             registry
         } else {
-            element.owner_document().custom_element_registry()
+            element
+                .owner_document_unrooted(cx.no_gc())
+                .custom_element_registry()
         }
     };
     if let Some(definition) = CustomElementRegistry::lookup_custom_element_definition(
@@ -1324,15 +1318,15 @@ impl CustomElementReactionStack {
 
     pub(crate) fn pop_current_element_queue(&self, cx: &mut JSContext) {
         rooted_vec!(let mut stack);
-        mem::swap(&mut *stack, &mut *self.stack.borrow_mut());
+        mem::swap(&mut *stack, &mut *self.stack.safe_borrow_mut(cx.no_gc()));
 
         if let Some(current_queue) = stack.last() {
             current_queue.invoke_reactions(cx);
         }
         stack.pop();
 
-        mem::swap(&mut *self.stack.borrow_mut(), &mut *stack);
-        self.stack.borrow_mut().append(&mut *stack);
+        mem::swap(&mut *self.stack.safe_borrow_mut(cx.no_gc()), &mut *stack);
+        self.stack.safe_borrow_mut(cx.no_gc()).append(&mut *stack);
     }
 
     /// <https://html.spec.whatwg.org/multipage/#enqueue-an-element-on-the-appropriate-element-queue>
@@ -1402,11 +1396,7 @@ impl CustomElementReactionStack {
             },
             CallbackReaction::AttributeChanged(local_name, old_val, val, namespace) => {
                 // Step 5.
-                if !definition
-                    .observed_attributes
-                    .iter()
-                    .any(|attr| *attr == *local_name)
-                {
+                if !definition.observed_attributes.contains(&local_name) {
                     return;
                 }
 
@@ -1416,7 +1406,7 @@ impl CustomElementReactionStack {
                 let mut realm = enter_auto_realm(cx, &*element.global());
                 let cx = &mut realm;
 
-                let local_name = DOMString::from(&*local_name);
+                let local_name = TracedDOMString::from(local_name).root();
                 rooted!(&in(cx) let mut name_value = UndefinedValue());
                 local_name.to_jsval(cx, name_value.handle_mut());
 
@@ -1432,7 +1422,7 @@ impl CustomElementReactionStack {
 
                 rooted!(&in(cx) let mut namespace_value = NullValue());
                 if namespace != ns!() {
-                    let namespace = DOMString::from(&*namespace);
+                    let namespace = TracedDOMString::from(namespace).root();
                     namespace.to_jsval(cx, namespace_value.handle_mut());
                 }
 
@@ -1566,7 +1556,7 @@ impl ElementQueue {
         while let Some(element) = self.next_element() {
             element.invoke_reactions(cx)
         }
-        self.queue.borrow_mut().clear();
+        self.queue.safe_borrow_mut(cx.no_gc()).clear();
     }
 
     fn next_element(&self) -> Option<DomRoot<Element>> {

@@ -4,7 +4,6 @@
 
 // For compile-fail tests only.
 // pub use script_bindings::cell::DomRefCell;
-pub use crate::dom::bindings::refcounted::TrustedPromise;
 // pub use crate::dom::bindings::root::Dom;
 pub use crate::dom::bindings::str::{ByteString, DOMString};
 // pub use crate::dom::node::Node;
@@ -104,4 +103,8 @@ pub mod encoding_detection {
 pub mod unminify {
     pub use crate::dom::html::htmlscriptelement::substitute_with_local_script;
     pub use crate::unminify::create_output_file;
+}
+
+pub mod console {
+    pub use crate::dom::console::{ConsoleTable, TableRow};
 }

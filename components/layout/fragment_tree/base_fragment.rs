@@ -20,6 +20,7 @@ use web_atoms::{LocalName, local_name, ns};
 
 use crate::dom::NodeExt;
 use crate::dom_traversal::NodeAndStyleInfo;
+use crate::fragment_tree::debug::PrintableRect;
 use crate::geom::{PhysicalPoint, PhysicalRect, PhysicalSize, SyncPhysicalRectAu};
 
 /// The Container Timing attributes aren't static atoms, so intern them once.
@@ -58,8 +59,7 @@ pub(crate) struct BaseFragment {
     pub flags: FragmentFlags,
 
     /// The content rect of this fragment in the parent fragment's content rectangle. This
-    /// does not include padding, border, or margin -- it only includes content. This is
-    /// relative to the parent containing block.
+    /// does not include padding, border, or margin -- it only includes content.
     rect: SyncPhysicalRectAu,
 
     /// A [`FragmentStatus`] used to track fragment reuse when collecting reflow statistics.
@@ -68,15 +68,14 @@ pub(crate) struct BaseFragment {
 
 impl std::fmt::Debug for BaseFragment {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut formatter = f.debug_struct("BaseFragment");
-        let mut formatter = formatter.field("tag", &self.tag);
-        if !self.flags.is_empty() {
-            formatter = formatter.field("flags", &self.flags);
-        }
-        formatter
-            .field("rect", &self.rect())
-            .field("status", &self.status())
-            .finish()
+        let node = self
+            .tag
+            .map(|tag| format!("{:?}", tag.node))
+            .unwrap_or_else(|| String::from("Anonymous"));
+        let mut flags = String::new();
+        bitflags::parser::to_writer(&self.flags, &mut flags)?;
+        let rect = PrintableRect(self.rect());
+        write!(f, "{rect:?} {node} {:?} {flags}", self.status())
     }
 }
 
@@ -300,6 +299,17 @@ bitflags! {
         /// `containertimingignore` attribute, so that it and its descendants do not
         /// contribute to any enclosing container root.
         const IS_CONTAINER_TIMING_IGNORE = 1 << 15;
+    }
+}
+
+impl FragmentFlags {
+    /// Whether or not this is a compressible replaced element.
+    /// <https://drafts.csswg.org/css-sizing-3/#min-content-zero>
+    ///
+    /// TODO: `<marquee>` should also be compressible replaced.
+    pub(crate) fn is_compressible_replaced(self) -> bool {
+        self.contains(Self::IS_REPLACED) ||
+            (self.contains(Self::IS_WIDGET) && !self.contains(Self::IS_BUTTON))
     }
 }
 

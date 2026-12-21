@@ -28,6 +28,7 @@ use net_traits::request::{
 };
 use script_bindings::cell::DomRefCell;
 use script_bindings::interfaces::HasOrigin;
+use script_bindings::trace::RootedTraceableBox;
 use servo_base::generic_channel::{GenericReceiver, RoutedReceiver};
 use servo_base::id::{BrowsingContextId, ScriptEventLoopId, WebViewId};
 use servo_constellation_traits::{MessagePortImpl, WorkerGlobalScopeInit, WorkerScriptLoadOrigin};
@@ -69,15 +70,17 @@ use crate::scripting::script_module::fetch_a_module_script_graph;
 use crate::tasks::task_queue::{QueuedTask, QueuedTaskConversion, TaskQueue};
 use crate::tasks::task_source::TaskSourceName;
 
+#[derive(MallocSizeOf)]
 pub(crate) enum SharedWorkerScriptMsg {
     CommonWorker(WorkerScriptMsg),
     Connect(MessagePortImpl),
     WakeUp,
 }
 
-#[allow(dead_code)]
 pub(crate) enum SharedWorkerControlMsg {
+    #[expect(dead_code)]
     Exit,
+    SetNetworkOnlineState(bool),
 }
 
 pub(crate) enum MixedMessage {
@@ -99,19 +102,6 @@ impl Drop for SharedWorkerRegistrationCleanup {
 }
 
 impl QueuedTaskConversion for SharedWorkerScriptMsg {
-    fn task_source_name(&self) -> Option<&TaskSourceName> {
-        let script_msg = match self {
-            SharedWorkerScriptMsg::CommonWorker(WorkerScriptMsg::Common(script_msg)) => script_msg,
-            _ => return None,
-        };
-        match script_msg {
-            CommonScriptMsg::Task(_category, _boxed, _pipeline_id, task_source) => {
-                Some(task_source)
-            },
-            _ => None,
-        }
-    }
-
     fn pipeline_id(&self) -> Option<servo_base::id::PipelineId> {
         None
     }
@@ -168,7 +158,6 @@ pub(crate) struct SharedWorkerGlobalScope {
     /// The [`WebViewId`] of the `WebView` that this worker is associated with.
     #[no_trace]
     webview_id: WebViewId,
-    #[ignore_malloc_size_of = "Defined in std"]
     task_queue: TaskQueue<SharedWorkerScriptMsg>,
     own_sender: Sender<SharedWorkerScriptMsg>,
     worker: DomRefCell<Option<TrustedSharedWorkerAddress>>,
@@ -285,7 +274,7 @@ impl SharedWorkerGlobalScope {
                 Some(ScriptEventLoopSender::SharedWorker(own_sender.clone())),
             ),
             webview_id,
-            task_queue: TaskQueue::new(receiver, own_sender.clone()),
+            task_queue: TaskQueue::new(receiver),
             own_sender,
             worker: DomRefCell::new(Some(worker)),
             parent_event_loop_sender,
@@ -406,6 +395,8 @@ impl SharedWorkerGlobalScope {
         let origin = current_global.origin().immutable().clone();
         let referrer = current_global.get_referrer();
         let is_secure_context = current_global.is_secure_context();
+        let upgrade_insecure_navigations_set =
+            current_global.upgrade_insecure_navigations_set().clone();
         let current_global_ancestor_trustworthy = current_global.has_trustworthy_ancestor_origin();
         let is_nested_browsing_context = current_global.is_nested_browsing_context();
         let worker_name = worker_name.to_string();
@@ -433,7 +424,9 @@ impl SharedWorkerGlobalScope {
                     origin: Origin::Origin(origin.clone()),
                     is_nested_browsing_context,
                     insecure_requests_policy,
+                    upgrade_insecure_navigations_set,
                     has_trustworthy_ancestor_origin: current_global_ancestor_trustworthy,
+                    network_partition_key: None,
                 };
 
                 let event_loop_sender = ScriptEventLoopSender::SharedWorker(own_sender.clone());
@@ -447,30 +440,28 @@ impl SharedWorkerGlobalScope {
                 // because it will never outlive it (runtime destruction happens at the end of this function)
                 let mut cx = unsafe { runtime.cx() };
                 let cx = &mut cx;
+
                 #[cfg(feature = "devtools")]
-                let debugger_global = DebuggerGlobalScope::new(
-                    pipeline_id,
-                    init.to_devtools_sender.clone(),
-                    init.from_devtools_sender
-                        .clone()
-                        .expect("Guaranteed by SharedWorker::Constructor"),
-                    init.mem_profiler_chan.clone(),
-                    init.time_profiler_chan.clone(),
-                    init.script_to_constellation_chan.clone(),
-                    init.script_to_embedder_chan.clone(),
-                    init.resource_threads.clone(),
-                    init.storage_threads.clone(),
-                    #[cfg(feature = "webgpu")]
-                    gpu_id_hub.clone(),
+                let debugger_global = DebuggerGlobalScope::new_if_needed(
                     cx,
+                    pipeline_id,
+                    &init.to_devtools_sender,
+                    &init.from_devtools_sender,
+                    &init.mem_profiler_chan,
+                    &init.time_profiler_chan,
+                    &init.script_to_constellation_chan,
+                    &init.script_to_embedder_chan,
+                    &init.resource_threads,
+                    &init.storage_threads,
+                    #[cfg(feature = "webgpu")]
+                    &gpu_id_hub,
                 );
 
                 #[cfg(feature = "devtools")]
                 let (devtools_mpsc_port, debugger_global_for_scope, devtools_enabled) = {
-                    debugger_global.execute(cx);
                     (
                         Some(from_devtools_receiver.route_preserving_errors()),
-                        Some(&*debugger_global),
+                        debugger_global.as_deref(),
                         init.to_devtools_sender.is_some(),
                     )
                 };
@@ -522,6 +513,7 @@ impl SharedWorkerGlobalScope {
                 struct ClearJsRuntime<'a>(&'a WorkerGlobalScope);
                 impl Drop for ClearJsRuntime<'_> {
                     fn drop(&mut self) {
+                        self.0.upcast::<GlobalScope>().tear_down();
                         self.0.clear_js_runtime();
                     }
                 }
@@ -533,7 +525,7 @@ impl SharedWorkerGlobalScope {
                 // Step 11.5.2. Let workerIsSecureContext be true if insideSettings is a secure context; otherwise, false.
                 let worker_is_secure_context = global_scope.is_secure_context();
                 #[cfg(feature = "devtools")]
-                if devtools_enabled {
+                if devtools_enabled && let Some(debugger_global) = &debugger_global {
                     debugger_global.fire_add_debuggee(
                         cx,
                         global_scope,
@@ -579,7 +571,9 @@ impl SharedWorkerGlobalScope {
                             credentials,
                             Some(IntroductionType::WORKER),
                             move |cx, module_tree| {
-                                worker_scope.on_complete(cx, module_tree.map(Script::Module));
+                                let module_script = module_tree
+                                    .map(|module| Script::Module(RootedTraceableBox::new(module)));
+                                worker_scope.on_complete(cx, module_script);
                             },
                         );
                     },
@@ -810,6 +804,10 @@ impl SharedWorkerGlobalScope {
             },
             MixedMessage::Control(SharedWorkerControlMsg::Exit) => {
                 return false;
+            },
+            MixedMessage::Control(SharedWorkerControlMsg::SetNetworkOnlineState(online)) => {
+                self.upcast::<WorkerGlobalScope>()
+                    .set_network_online_state(online);
             },
             MixedMessage::Timer => {},
         }

@@ -15,8 +15,8 @@ use js::glue::{
 use js::jsapi::{Heap, IsWindowProxy, JS_DeprecatedStringHasLatin1Chars, JSObject};
 use js::jsval::{ObjectValue, StringValue, UndefinedValue};
 use js::rust::wrappers2::{
-    IsArrayObject, JS_GetLatin1StringCharsAndLength, JS_GetProperty,
-    JS_GetTwoByteStringCharsAndLength, JS_NewStringCopyN, UnwrapObjectDynamic,
+    IsArrayObject, JS_GetLatin1StringCharsAndLength, JS_GetTwoByteStringCharsAndLength,
+    JS_NewStringCopyN, UnwrapObjectDynamic,
 };
 use js::rust::{
     HandleId, HandleObject, HandleValue, MutableHandleValue, ToString, get_object_class,
@@ -30,9 +30,10 @@ use crate::codegen::GenericBindings::EventModifierInitBinding::EventModifierInit
 use crate::codegen::PrototypeList;
 use crate::error::{Error, Fallible};
 use crate::inheritance::Castable;
+use crate::js::JS_GetProperty;
 use crate::num::Finite;
 use crate::reflector::{DomObject, Reflector};
-use crate::root::DomRoot;
+use crate::root::{Dom, DomRoot};
 use crate::str::{ByteString, DOMString, USVString};
 use crate::trace::RootedTraceableBox;
 use crate::utils::{DOMClass, DOMJSClass};
@@ -199,6 +200,13 @@ impl<T: DomObject + IDLInterface> FromJSValConvertible for DomRoot<T> {
 impl<T: DomObject> ToJSValConvertible for DomRoot<T> {
     fn to_jsval(&self, cx: &mut JSContext, rval: MutableHandleValue) {
         self.reflector().to_jsval(cx, rval);
+    }
+}
+
+impl<T: DomObject> ToJSValConvertible for Dom<T> {
+    fn to_jsval(&self, cx: &mut JSContext, rval: MutableHandleValue) {
+        let root = self.as_rooted();
+        root.to_jsval(cx, rval);
     }
 }
 
@@ -384,8 +392,13 @@ where
 pub fn jsid_to_string(cx: &js::context::JSContext, id: HandleId) -> Option<DOMString> {
     let id_raw = *id;
     if id_raw.is_string() {
-        let jsstr = ptr::NonNull::new(id_raw.to_string()).unwrap();
-        return Some(unsafe { jsstr_to_string(cx, jsstr) }.into());
+        let jsstr = id_raw.to_string();
+        return Some(unsafe {
+            // Safe as `to_string` should always point to a valid JSString.
+            DOMString::from_raw_js_string(cx, jsstr).expect(
+                "Should always be able to convert a property id that is a string to a DOMString",
+            )
+        });
     }
 
     if id_raw.is_int() {
@@ -631,7 +644,7 @@ pub fn get_property_jsval(
     name: &ffi::CStr,
     rval: MutableHandleValue,
 ) -> Fallible<()> {
-    if unsafe { !JS_GetProperty(cx, object, name.as_ptr(), rval) } {
+    if !JS_GetProperty(cx, object, name, rval) {
         return Err(Error::JSFailed);
     }
 

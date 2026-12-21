@@ -3,13 +3,13 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::Cell;
+use std::rc::Rc;
 
 use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix};
 use js::context::JSContext;
 use js::rust::HandleObject;
 
-use crate::dom::ElementCreator;
 use crate::dom::bindings::codegen::Bindings::HTMLTitleElementBinding::HTMLTitleElementMethods;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::DomRoot;
@@ -18,6 +18,7 @@ use crate::dom::document::Document;
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{BindContext, ChildrenMutation, Node};
+use crate::dom::{ElementCreator, MoveContext};
 
 #[dom_struct]
 pub(crate) struct HTMLTitleElement {
@@ -50,9 +51,9 @@ impl HTMLTitleElement {
         proto: Option<HandleObject>,
         creator: ElementCreator,
     ) -> DomRoot<HTMLTitleElement> {
-        Node::reflect_node_with_proto(
+        Node::reflect_weak_referenceable_node_with_proto(
             cx,
-            Box::new(HTMLTitleElement::new_inherited(
+            Rc::new(HTMLTitleElement::new_inherited(
                 local_name,
                 prefix,
                 document,
@@ -105,9 +106,20 @@ impl VirtualMethods for HTMLTitleElement {
         if let Some(s) = self.super_type() {
             s.bind_to_tree(cx, context);
         }
-        let node = self.upcast::<Node>();
         if context.tree_is_in_a_document_tree {
-            node.owner_doc().title_changed();
+            self.upcast::<Node>().owner_doc_unrooted(cx).title_changed();
+        }
+    }
+
+    fn moving_steps(&self, cx: &mut JSContext, context: &MoveContext) {
+        if let Some(super_type) = self.super_type() {
+            super_type.moving_steps(cx, context);
+        }
+        // Note: This is unspecified, but Servo needs to be informed whenever the title changes
+        // position in the tree.
+        let node = self.upcast::<Node>();
+        if node.is_in_a_document_tree() {
+            node.owner_doc_unrooted(cx).title_changed();
         }
     }
 

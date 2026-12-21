@@ -2,6 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::rc::Rc;
+
 use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix, local_name};
 use js::rust::HandleObject;
@@ -37,9 +39,9 @@ impl HTMLMarqueeElement {
         document: &Document,
         proto: Option<HandleObject>,
     ) -> DomRoot<Self> {
-        Node::reflect_node_with_proto(
+        Node::reflect_weak_referenceable_node_with_proto(
             cx,
-            Box::new(Self::new_inherited(local_name, prefix, document)),
+            Rc::new(Self::new_inherited(local_name, prefix, document)),
             document,
             proto,
         )
@@ -56,6 +58,18 @@ impl HTMLMarqueeElementMethods<crate::DomTypeHolder> for HTMLMarqueeElement {
     make_getter!(Height, "height");
     // <https://html.spec.whatwg.org/multipage/#dom-marquee-height>
     make_dimension_setter!(SetHeight, "height");
+
+    // https://html.spec.whatwg.org/multipage/#dom-marquee-hspace
+    make_dimension_uint_getter!(Hspace, "hspace");
+
+    // https://html.spec.whatwg.org/multipage/#dom-marquee-hspace
+    make_dimension_uint_setter!(SetHspace, "hspace");
+
+    // https://html.spec.whatwg.org/multipage/#dom-marquee-vspace
+    make_dimension_uint_getter!(Vspace, "vspace");
+
+    // https://html.spec.whatwg.org/multipage/#dom-marquee-vspace
+    make_dimension_uint_setter!(SetVspace, "vspace");
 }
 
 impl VirtualMethods for HTMLMarqueeElement {
@@ -65,7 +79,10 @@ impl VirtualMethods for HTMLMarqueeElement {
 
     fn attribute_affects_presentational_hints(&self, attr: AttrRef<'_>) -> bool {
         match attr.local_name() {
-            &local_name!("width") | &local_name!("height") => true,
+            &local_name!("width") |
+            &local_name!("height") |
+            &local_name!("hspace") |
+            &local_name!("vspace") => true,
             _ => self
                 .super_type()
                 .unwrap()
@@ -75,8 +92,10 @@ impl VirtualMethods for HTMLMarqueeElement {
 
     fn parse_plain_attribute(&self, name: &LocalName, value: DOMString) -> AttrValue {
         match *name {
-            local_name!("width") => AttrValue::from_dimension(value.into()),
-            local_name!("height") => AttrValue::from_dimension(value.into()),
+            local_name!("width") |
+            local_name!("height") |
+            local_name!("hspace") |
+            local_name!("vspace") => AttrValue::from_dimension(value.into()),
             _ => self
                 .super_type()
                 .unwrap()
@@ -94,5 +113,15 @@ impl LayoutDom<'_, HTMLMarqueeElement> {
     pub(crate) fn height(self) -> LengthOrPercentageOrAuto {
         self.upcast::<Element>()
             .dimension_attr_value(local_name!("height"))
+    }
+
+    pub(crate) fn margin_right_left(self) -> LengthOrPercentageOrAuto {
+        self.upcast::<Element>()
+            .dimension_attr_value(local_name!("hspace"))
+    }
+
+    pub(crate) fn margin_top_bottom(self) -> LengthOrPercentageOrAuto {
+        self.upcast::<Element>()
+            .dimension_attr_value(local_name!("vspace"))
     }
 }

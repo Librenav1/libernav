@@ -2,11 +2,14 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::rc::Rc;
+
 use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix, local_name};
 use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
 use script_bindings::cell::DomRefCell;
+use script_bindings::domstring::TracedDOMString;
 
 use crate::dom::bindings::codegen::Bindings::HTMLOutputElementBinding::HTMLOutputElementMethods;
 use crate::dom::bindings::inheritance::Castable;
@@ -28,7 +31,7 @@ pub(crate) struct HTMLOutputElement {
     htmlelement: HTMLElement,
     form_owner: MutNullableDom<HTMLFormElement>,
     labels_node_list: MutNullableDom<NodeList>,
-    default_value_override: DomRefCell<Option<DOMString>>,
+    default_value_override: DomRefCell<Option<TracedDOMString>>,
     validity_state: MutNullableDom<ValidityState>,
 }
 
@@ -54,9 +57,9 @@ impl HTMLOutputElement {
         document: &Document,
         proto: Option<HandleObject>,
     ) -> DomRoot<HTMLOutputElement> {
-        Node::reflect_node_with_proto(
+        Node::reflect_weak_referenceable_node_with_proto(
             cx,
-            Box::new(HTMLOutputElement::new_inherited(
+            Rc::new(HTMLOutputElement::new_inherited(
                 local_name, prefix, document,
             )),
             document,
@@ -66,7 +69,7 @@ impl HTMLOutputElement {
 
     pub(crate) fn reset(&self, cx: &mut JSContext) {
         Node::string_replace_all(cx, self.DefaultValue(), self.upcast::<Node>());
-        *self.default_value_override.borrow_mut() = None;
+        *self.default_value_override.safe_borrow_mut(cx.no_gc()) = None;
     }
 }
 
@@ -83,7 +86,7 @@ impl HTMLOutputElementMethods<crate::DomTypeHolder> for HTMLOutputElement {
     fn DefaultValue(&self) -> DOMString {
         let dvo = self.default_value_override.borrow();
         if let Some(ref dv) = *dvo {
-            dv.clone()
+            dv.clone().root()
         } else {
             self.upcast::<Node>().descendant_text_content()
         }
@@ -96,7 +99,7 @@ impl HTMLOutputElementMethods<crate::DomTypeHolder> for HTMLOutputElement {
             Node::string_replace_all(cx, value, self.upcast::<Node>());
         } else {
             // Step 2, if not returned from step 1
-            *self.default_value_override.borrow_mut() = Some(value);
+            *self.default_value_override.safe_borrow_mut(cx.no_gc()) = Some(value.traced());
         }
     }
 
@@ -107,7 +110,8 @@ impl HTMLOutputElementMethods<crate::DomTypeHolder> for HTMLOutputElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-output-value>
     fn SetValue(&self, cx: &mut JSContext, value: DOMString) {
-        *self.default_value_override.borrow_mut() = Some(self.DefaultValue());
+        *self.default_value_override.safe_borrow_mut(cx.no_gc()) =
+            Some(self.DefaultValue().traced());
         Node::string_replace_all(cx, value, self.upcast::<Node>());
     }
 
@@ -195,6 +199,13 @@ impl Validatable for HTMLOutputElement {
     fn validity_state(&self, cx: &mut JSContext) -> DomRoot<ValidityState> {
         self.validity_state
             .or_init(|| ValidityState::new(cx, &self.owner_window(), self.upcast()))
+    }
+
+    fn satisfies_constraints(&self) -> bool {
+        let Some(validity_state) = self.validity_state.get() else {
+            return true;
+        };
+        validity_state.invalid_flags().is_empty()
     }
 
     fn is_instance_validatable(&self, _no_gc: &NoGC) -> bool {

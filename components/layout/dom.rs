@@ -2,7 +2,9 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::cell::OnceCell;
 use std::marker::PhantomData;
+use std::sync::atomic::Ordering;
 
 use atomic_refcell::{AtomicRef, AtomicRefCell, AtomicRefMut};
 use layout_api::{
@@ -20,6 +22,7 @@ use style::selector_parser::PseudoElement;
 use style::values::specified::box_::DisplayOutside as StyloDisplayOutside;
 use web_atoms::{local_name, ns};
 
+use crate::BoxTree;
 use crate::cell::{ArcRefCell, WeakRefCell};
 use crate::context::LayoutContext;
 use crate::dom_traversal::{Contents, NodeAndStyleInfo};
@@ -92,7 +95,17 @@ impl InnerDOMLayoutData {
 
     fn repair_style(&self, node: &ServoLayoutNode, context: &SharedStyleContext) {
         if let Some(layout_object) = &*self.self_box.borrow() {
-            layout_object.repair_style(context, node, &node.style(context));
+            let new_style = node.style(context);
+            let style = if node.as_element().is_some_and(|element| element.is_root()) {
+                BoxTree::style_with_writing_mode_source_style(
+                    new_style,
+                    &BoxTree::writing_mode_source_style(context, *node),
+                )
+            } else {
+                new_style
+            };
+
+            layout_object.repair_style(context, node, &style);
         }
 
         for pseudo_layout_data in self.pseudo_boxes.iter() {
@@ -106,10 +119,11 @@ impl InnerDOMLayoutData {
         }
     }
 
-    fn with_layout_box_base(&self, callback: impl FnOnce(&LayoutBoxBase)) {
-        if let Some(data) = self.self_box.borrow().as_ref() {
-            data.with_base(callback);
-        }
+    fn with_layout_box_base<T>(&self, callback: impl FnOnce(&LayoutBoxBase) -> T) -> Option<T> {
+        self.self_box
+            .borrow()
+            .as_ref()
+            .and_then(|data| data.with_base(callback))
     }
 
     fn with_layout_box_base_including_pseudos(&self, mut callback: impl FnMut(&LayoutBoxBase)) {
@@ -133,6 +147,7 @@ pub(super) enum LayoutBox {
     TableLevelBox(TableLevelBox),
     TaffyItemBox(ArcRefCell<TaffyItemBox>),
     Text(ArcRefCell<TextRun>),
+    Widget(ArcRefCell<IndependentFormattingContext>),
 }
 
 impl LayoutBox {
@@ -155,6 +170,7 @@ impl LayoutBox {
             LayoutBox::FlexLevel(flex_level_box) => flex_level_box.borrow().with_base(callback),
             LayoutBox::TaffyItemBox(taffy_item_box) => taffy_item_box.borrow().with_base(callback),
             LayoutBox::TableLevelBox(table_box) => table_box.with_base(callback),
+            LayoutBox::Widget(widget_context) => callback(&widget_context.borrow().base),
         })
     }
 
@@ -175,6 +191,7 @@ impl LayoutBox {
                 taffy_item_box.borrow_mut().with_base_mut(callback)
             },
             LayoutBox::TableLevelBox(table_box) => table_box.with_base_mut(callback),
+            LayoutBox::Widget(widget_context) => callback(&mut widget_context.borrow_mut().base),
         })
     }
 
@@ -209,6 +226,9 @@ impl LayoutBox {
             LayoutBox::Text(..) => {
                 // There is nothing to update in this case.
             },
+            LayoutBox::Widget(widget_context) => widget_context
+                .borrow_mut()
+                .repair_style(context, node, new_style),
         }
     }
 
@@ -230,6 +250,9 @@ impl LayoutBox {
             Self::Text(..) => {
                 // This kind of box cannot have children, so no need to do anything.
             },
+            LayoutBox::Widget(widget_context) => {
+                widget_context.borrow().attached_to_tree(layout_box)
+            },
         }
     }
 
@@ -250,6 +273,7 @@ impl LayoutBox {
                 WeakLayoutBox::TaffyItemBox(taffy_item_box.downgrade())
             },
             Self::Text(text_run) => WeakLayoutBox::Text(text_run.downgrade()),
+            Self::Widget(widget_context) => WeakLayoutBox::Widget(widget_context.downgrade()),
         }
     }
 
@@ -305,6 +329,7 @@ impl LayoutBox {
                 }
             },
             LayoutBox::Text(..) => None,
+            LayoutBox::Widget(widget_context) => callback(&widget_context.borrow()),
         }
     }
 
@@ -347,6 +372,7 @@ pub(super) enum WeakLayoutBox {
     TableLevelBox(WeakTableLevelBox),
     TaffyItemBox(WeakRefCell<TaffyItemBox>),
     Text(WeakRefCell<TextRun>),
+    Widget(WeakRefCell<IndependentFormattingContext>),
 }
 
 impl WeakLayoutBox {
@@ -365,6 +391,7 @@ impl WeakLayoutBox {
                 LayoutBox::TaffyItemBox(taffy_item_box.upgrade()?)
             },
             Self::Text(text_run) => LayoutBox::Text(text_run.upgrade()?),
+            Self::Widget(widget_context) => LayoutBox::Widget(widget_context.upgrade()?),
         })
     }
 }
@@ -382,7 +409,11 @@ impl GenericLayoutDataTrait for DOMLayoutData {
         self
     }
 
-    fn set_text_run_selection(&self, new_range: Option<RangeAny<Utf32CodeUnits>>) -> bool {
+    fn set_text_run_selection(
+        &self,
+        new_range: Option<RangeAny<Utf32CodeUnits>>,
+        new_paints_caret: bool,
+    ) -> bool {
         let inner = self.0.borrow();
         // When `::first-letter` is used, one DOM text node can generate multiple text runs
         // so there isn’t a single place to set the new range
@@ -395,6 +426,11 @@ impl GenericLayoutDataTrait for DOMLayoutData {
         }
         if let Some(LayoutBox::Text(text_run)) = &*inner.self_box.borrow() {
             *text_run.borrow().run_data.selection.borrow_mut() = new_range;
+            text_run
+                .borrow()
+                .run_data
+                .paints_caret
+                .store(new_paints_caret, Ordering::Relaxed);
             true
         } else {
             false
@@ -522,7 +558,9 @@ pub(crate) trait NodeExt<'dom> {
 
     /// Run `callback` on the fragments without cloning them. Returns `None` if the node has no box.
     fn with_fragments<T>(&self, callback: impl FnOnce(&[Fragment]) -> T) -> Option<T>;
-    fn with_layout_box_base(&self, callback: impl FnMut(&LayoutBoxBase));
+    /// Run `callback` on the `LayoutBoxBase` of this node's box or the box of its pseudo-element.
+    /// Returns `None` if there is no such box.
+    fn with_layout_box_base<T>(&self, callback: impl FnOnce(&LayoutBoxBase) -> T) -> Option<T>;
     fn with_layout_box_base_including_pseudos(&self, callback: impl FnMut(&LayoutBoxBase));
 
     fn repair_style(&self, context: &SharedStyleContext);
@@ -602,7 +640,7 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
         Some((
             VideoInfo {
                 image_key: data.current_frame.map(|frame| frame.image_key),
-                poster_url: data.poster_url,
+                poster_or_src_url: data.poster_or_src_url,
             },
             natural_size,
         ))
@@ -748,10 +786,24 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
         }
     }
 
-    fn with_layout_box_base(&self, callback: impl FnMut(&LayoutBoxBase)) {
-        if let Some(inner_layout_data) = self.inner_layout_data() {
-            inner_layout_data.with_layout_box_base(callback);
-        }
+    fn with_layout_box_base<T>(&self, callback: impl FnOnce(&LayoutBoxBase) -> T) -> Option<T> {
+        let pseudo_element_chain = self.pseudo_element_chain();
+        let inner_layout_data = self.inner_layout_data()?;
+        let Some(primary) = pseudo_element_chain.primary else {
+            return inner_layout_data.with_layout_box_base(callback);
+        };
+
+        let primary_data = inner_layout_data.pseudo_layout_data(primary)?;
+        drop(inner_layout_data);
+        let Some(secondary) = pseudo_element_chain.secondary else {
+            return primary_data.borrow().with_layout_box_base(callback);
+        };
+
+        primary_data
+            .borrow()
+            .pseudo_layout_data(secondary)?
+            .borrow()
+            .with_layout_box_base(callback)
     }
 
     fn with_layout_box_base_including_pseudos(&self, callback: impl FnMut(&LayoutBoxBase)) {
@@ -820,6 +872,7 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
             ),
             LayoutBox::TaffyItemBox(..) => true,
             LayoutBox::Text(..) => unreachable!("An element should never be a text node"),
+            LayoutBox::Widget(..) => unreachable!("Widgets are always pseudo-elements."),
         }
     }
 
@@ -854,13 +907,26 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
         let Display::GeneratingBox(display) = box_style.display.into() else {
             return false;
         };
-        let contents = || {
-            assert!(
-                self.pseudo_element_chain().is_empty(),
-                "Shouldn't try to rebuild box tree from a pseudo-element"
-            );
-            Contents::for_element(info.node, layout_context)
-        };
+        assert!(
+            self.pseudo_element_chain().is_empty(),
+            "Shouldn't try to rebuild box tree from a pseudo-element"
+        );
+
+        // Do not attempt this kind of incremental layout when elements are in the top layer.
+        //
+        // TODO: This can cause a full box tree rebuild to escape to the entire page, so this should
+        // be handled incrementally as well. It requires special handling for the backdrop pseudo,
+        // which we do not implement yet.
+        let was_in_top_layer = self.with_layout_box_base(|base| base.style.in_top_layer());
+        if info.style.in_top_layer() || was_in_top_layer != Some(false) {
+            return false;
+        }
+
+        // TODO: Use a `LazyCell` once `LazyCell::into_inner()` stabilizes.
+        let contents = OnceCell::new();
+        let compute_contents = || Contents::for_element(info.node, layout_context);
+        let display =
+            || display.used_value_for_contents(contents.get_or_init(compute_contents), &info);
         match layout_box {
             LayoutBox::DisplayContents(..) => false,
             LayoutBox::BlockLevel(block_level) => {
@@ -875,7 +941,7 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
                         let DisplayGeneratingBox::OutsideInside {
                             outside: DisplayOutside::Block,
                             inside: display_inside,
-                        } = display
+                        } = display()
                         else {
                             return false;
                         };
@@ -883,7 +949,7 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
                             BlockLevelCreator::new_for_inflow_block_level_element(
                                 &info,
                                 display_inside,
-                                contents(),
+                                contents.into_inner().unwrap_or_else(compute_contents),
                                 independent_formatting_context.propagated_data,
                             ),
                             BlockLevelCreator::Independent { .. }
@@ -931,7 +997,7 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
                     true
                 },
                 InlineItem::Atomic(atomic_box, _, _) => {
-                    let flags = match contents() {
+                    let flags = match contents.get_or_init(compute_contents) {
                         Contents::NonReplaced(_) => FragmentFlags::empty(),
                         Contents::Replaced(_) => FragmentFlags::IS_REPLACED,
                         Contents::Widget(_) => FragmentFlags::IS_WIDGET,
@@ -971,7 +1037,7 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
             },
             LayoutBox::TableLevelBox(table_level_box) => match table_level_box {
                 TableLevelBox::Caption(caption) => {
-                    if display !=
+                    if display() !=
                         DisplayGeneratingBox::LayoutInternal(DisplayLayoutInternal::TableCaption)
                     {
                         return false;
@@ -980,7 +1046,7 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
                     true
                 },
                 TableLevelBox::Cell(table_cell) => {
-                    if display !=
+                    if display() !=
                         DisplayGeneratingBox::LayoutInternal(DisplayLayoutInternal::TableCell)
                     {
                         return false;
@@ -995,6 +1061,7 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
             },
             LayoutBox::TaffyItemBox(..) => false,
             LayoutBox::Text(..) => unreachable!("An element should never be a text node"),
+            LayoutBox::Widget(..) => unreachable!("Widgets are always pseudo-elements."),
         }
     }
 

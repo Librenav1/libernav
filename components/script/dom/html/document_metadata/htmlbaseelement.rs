@@ -2,6 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::rc::Rc;
+
 use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix, local_name};
 use js::context::JSContext;
@@ -9,6 +11,7 @@ use js::rust::HandleObject;
 use script_bindings::cell::DomRefCell;
 use servo_url::ServoUrl;
 
+use crate::dom::MoveContext;
 use crate::dom::bindings::codegen::Bindings::HTMLBaseElementBinding::HTMLBaseElementMethods;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::DomRoot;
@@ -50,9 +53,9 @@ impl HTMLBaseElement {
         document: &Document,
         proto: Option<HandleObject>,
     ) -> DomRoot<HTMLBaseElement> {
-        Node::reflect_node_with_proto(
+        Node::reflect_weak_referenceable_node_with_proto(
             cx,
-            Box::new(HTMLBaseElement::new_inherited(local_name, prefix, document)),
+            Rc::new(HTMLBaseElement::new_inherited(local_name, prefix, document)),
             document,
             proto,
         )
@@ -92,11 +95,11 @@ impl HTMLBaseElement {
                 ))
         {
             // then set element's frozen base URL to document's fallback base URL and return.
-            *self.frozen_base_url.borrow_mut() = Some(document_fallback_url);
+            *self.frozen_base_url.safe_borrow_mut(cx.no_gc()) = Some(document_fallback_url);
             return;
         }
         // Step 4. Set element's frozen base URL to urlRecord.
-        *self.frozen_base_url.borrow_mut() = url_record;
+        *self.frozen_base_url.safe_borrow_mut(cx.no_gc()) = url_record;
         // Step 5. Respond to base URL changes given document.
         // TODO
     }
@@ -140,6 +143,12 @@ impl HTMLBaseElementMethods<crate::DomTypeHolder> for HTMLBaseElement {
 
     // https://html.spec.whatwg.org/multipage/#dom-base-href
     make_setter!(SetHref, "href");
+
+    // https://html.spec.whatwg.org/multipage/#dom-base-target
+    make_getter!(Target, "target");
+
+    // https://html.spec.whatwg.org/multipage/#dom-base-target
+    make_setter!(SetTarget, "target");
 }
 
 impl VirtualMethods for HTMLBaseElement {
@@ -174,9 +183,19 @@ impl VirtualMethods for HTMLBaseElement {
     fn bind_to_tree(&self, cx: &mut JSContext, context: &BindContext) {
         self.super_type().unwrap().bind_to_tree(cx, context);
         // https://html.spec.whatwg.org/multipage/#frozen-base-url
-        // > The base element becomes the first base element in tree order with an href content attribute in its Document.
-        let document = self.owner_document();
-        document.refresh_base_element(cx);
+        // > The base element becomes the first base element in tree order with an href content
+        // > attribute in its Document.
+        self.owner_document().refresh_base_element(cx);
+    }
+
+    fn moving_steps(&self, cx: &mut JSContext, context: &MoveContext) {
+        if let Some(super_type) = self.super_type() {
+            super_type.moving_steps(cx, context);
+        }
+        // https://html.spec.whatwg.org/multipage/#frozen-base-url
+        // > The base element becomes the first base element in tree order with an href content
+        // > attribute in its Document.
+        self.owner_document().refresh_base_element(cx);
     }
 
     fn unbind_from_tree(&self, cx: &mut JSContext, context: &UnbindContext) {

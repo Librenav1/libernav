@@ -5,13 +5,14 @@
 use std::cell::{Cell, Ref};
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::rc::Rc;
 
 use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix, local_name, ns};
 use js::context::JSContext;
 use js::rust::HandleObject;
 use script_bindings::cell::DomRefCell;
-use script_bindings::domstring::DOMString;
+use script_bindings::domstring::{DOMString, TracedDOMString};
 use style::selector_parser::PseudoElement;
 
 use crate::dom::bindings::codegen::Bindings::HTMLDetailsElementBinding::HTMLDetailsElementMethods;
@@ -41,7 +42,7 @@ use crate::dom::text::Text;
 use crate::dom::toggleevent::ToggleEvent;
 
 /// The summary that should be presented if no `<summary>` element is present
-const DEFAULT_SUMMARY: &str = "Details";
+static DEFAULT_SUMMARY: &str = "Details";
 
 /// Holds handles to all slots in the UA shadow tree
 ///
@@ -68,7 +69,7 @@ impl UAShadowRoot<ShadowTree> for HTMLDetailsElement {
         let fallback_summary = DomRoot::downcast::<HTMLElement>(fallback_summary).unwrap();
         fallback_summary
             .upcast::<Node>()
-            .set_text_content_for_element(cx, Some(DEFAULT_SUMMARY.into()));
+            .set_text_content_for_element(cx, Some(DOMString::from_static(DEFAULT_SUMMARY)));
         summary
             .upcast::<Node>()
             .AppendChild(cx, fallback_summary.upcast::<Node>())
@@ -82,11 +83,14 @@ impl UAShadowRoot<ShadowTree> for HTMLDetailsElement {
             .upcast::<Node>()
             .set_implemented_pseudo_element(PseudoElement::DetailsContent);
 
-        let _ = self.shadow_tree.borrow_mut().insert(ShadowTree {
-            summary: summary.as_traced(),
-            details_content: details_content.as_traced(),
-            implicit_summary: fallback_summary.as_traced(),
-        });
+        let _ = self
+            .shadow_tree
+            .safe_borrow_mut(cx.no_gc())
+            .insert(ShadowTree {
+                summary: summary.as_traced(),
+                details_content: details_content.as_traced(),
+                implicit_summary: fallback_summary.as_traced(),
+            });
     }
 
     fn borrow_for_shadow_tree(&self) -> Ref<'_, Option<ShadowTree>> {
@@ -109,7 +113,7 @@ pub(crate) struct HTMLDetailsElement {
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 pub(crate) struct DetailsNameGroups {
     /// Map from `name` attribute to a list of details elements.
-    pub(crate) groups: HashMap<DOMString, Vec<Dom<HTMLDetailsElement>>>,
+    pub(crate) groups: HashMap<TracedDOMString, Vec<Dom<HTMLDetailsElement>>>,
 }
 
 /// Describes how to proceed in case two details elements in the same
@@ -129,7 +133,7 @@ impl DetailsNameGroups {
         }
 
         debug!("Registering details element with name={name:?}");
-        let details_elements_with_the_same_name = self.groups.entry(name).or_default();
+        let details_elements_with_the_same_name = self.groups.entry(name.traced()).or_default();
 
         // The spec tells us to keep the list in tree order, but that's not actually necessary.
         details_elements_with_the_same_name.push(Dom::from_ref(details_element));
@@ -145,7 +149,7 @@ impl DetailsNameGroups {
         }
 
         debug!("Unregistering details element with name={name:?}");
-        let Entry::Occupied(mut entry) = self.groups.entry(name) else {
+        let Entry::Occupied(mut entry) = self.groups.entry(name.traced()) else {
             panic!("details element is not registered");
         };
         entry
@@ -188,9 +192,9 @@ impl HTMLDetailsElement {
         document: &Document,
         proto: Option<HandleObject>,
     ) -> DomRoot<HTMLDetailsElement> {
-        Node::reflect_node_with_proto(
+        Node::reflect_weak_referenceable_node_with_proto(
             cx,
-            Box::new(HTMLDetailsElement::new_inherited(
+            Rc::new(HTMLDetailsElement::new_inherited(
                 local_name, prefix, document,
             )),
             document,
@@ -214,16 +218,21 @@ impl HTMLDetailsElement {
     fn update_shadow_tree_contents(&self, cx: &mut JSContext) {
         let shadow_tree = self.shadow_tree(cx);
 
-        if let Some(summary) = self.find_corresponding_summary_element() {
-            shadow_tree
-                .summary
-                .Assign(cx, vec![ElementOrText::Element(DomRoot::upcast(summary))]);
+        let summary = self.find_corresponding_summary_element();
+        if let Some(summary) = summary.as_ref() {
+            shadow_tree.summary.Assign(
+                cx,
+                vec![ElementOrText::Element(DomRoot::upcast(summary.clone()))],
+            );
         }
 
         let mut slottable_children = vec![];
         for child in self.upcast::<Node>().children() {
             if let Some(element) = child.downcast::<Element>() {
-                if element.local_name() == &local_name!("summary") {
+                if summary
+                    .as_ref()
+                    .is_some_and(|summary| summary.upcast::<Element>() == element)
+                {
                     continue;
                 }
 
@@ -455,7 +464,8 @@ impl VirtualMethods for HTMLDetailsElement {
                 );
             }
 
-            self.upcast::<Element>().set_open_state(self.Open());
+            self.upcast::<Element>()
+                .set_open_state(cx.no_gc(), self.Open());
         }
     }
 
